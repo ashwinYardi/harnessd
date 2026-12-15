@@ -35,7 +35,6 @@ const FLAKY: CoordinatorThread = {
   createdAt: ago(200),
   lastActivityAt: ago(5),
   archivedAt: null,
-  summary: "The port was taken, so QA moved to a free one.",
 };
 const OLD: CoordinatorThread = {
   id: "t-old",
@@ -537,9 +536,9 @@ test("at phone width the list opens as a sheet from a one-line chat header", asy
   await click(trigger);
   const sheet = document.querySelector<HTMLElement>('[data-slot="thread-sheet"]');
   expect(sheet).not.toBeNull();
-  // The sheet holds the same rows as the wide list, with their summary and state.
+  // The sheet holds the same rows as the wide list, with their state and time.
   expect(rowNames()).toEqual(["Main", "Flaky QA browser", "Release notes"]);
-  expect(rowFor("t-flaky").textContent).toContain("The port was taken");
+  expect(rowFor("t-flaky").querySelector("[data-thread-state]")?.textContent).toBe("Idle");
   expect(sheet?.querySelector("[data-archived-toggle]")?.textContent).toContain("Archived");
   // Rename and Archive sit at its foot, and both are off on Main.
   const actions = [
@@ -553,19 +552,14 @@ test("at phone width the list opens as a sheet from a one-line chat header", asy
   expect(document.querySelector('[data-slot="thread-sheet"]')).toBeNull();
 });
 
-test("each row shows its summary line, its state word and its last activity time", async () => {
+test("each row shows its state word and its last activity time, with no placeholder line", async () => {
   await renderView({
     coordinator: { state: "waiting", openCount: 1 },
   } as Partial<ShellContext>);
   const flaky = rowFor("t-flaky");
-  expect(flaky.querySelector("[data-thread-summary]")?.textContent).toBe(
-    "Idle·The port was taken, so QA moved to a free one.",
-  );
+  expect(flaky.querySelector("[data-thread-line]")?.textContent).toBe("Idle");
   expect(flaky.querySelector("[data-thread-time]")?.textContent).toBe("5m ago");
-  // A thread with no summary yet says so, not a blank line.
-  expect(rowFor("t-release").querySelector("[data-thread-summary]")?.textContent).toContain(
-    "No summary yet",
-  );
+  expect(flaky.title).toBe("Flaky QA browser");
   // Main holds an open question: a cue lamp and the word, never colour alone.
   const main = rowFor("main-id").querySelector("[data-thread-state]");
   expect(main?.getAttribute("data-thread-state")).toBe("waiting");

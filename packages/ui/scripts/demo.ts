@@ -1389,41 +1389,6 @@ const addThread = (name: string, createdAt = nowIso()): CoordinatorThread => {
   return thread;
 };
 
-/**
- * The daemon's thread row rules (MET-1068, chat-threads.ts), mirrored for the demo: a
- * reply's first sentence is the row's summary, and the first finished turn of a
- * default-named topic takes a title from the owner's first message.
- */
-const demoProse = (text: string): string | undefined =>
-  text
-    .replace(/```[\s\S]*?(```|$)/g, "\n")
-    .split("\n")
-    .map((line) =>
-      line
-        .replace(/^\s*(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)/, "")
-        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/[*_`~|]/g, "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-    .find((line) => line !== "");
-const demoSentence = (line: string): string => /^(.+?[.!?])(\s|$)/.exec(line)?.[1] ?? line;
-const demoCut = (text: string, max: number): string => {
-  if (text.length <= max) return text;
-  const head = text.slice(0, max - 1);
-  const space = head.lastIndexOf(" ");
-  return `${(space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.-]+$/, "")}…`;
-};
-const demoSummary = (text: string): string | undefined => {
-  const line = demoProse(text);
-  return line === undefined ? undefined : demoCut(demoSentence(line), 120);
-};
-const demoTitle = (text: string): string | undefined => {
-  const line = demoProse(text);
-  const sentence = line === undefined ? "" : demoSentence(line).replace(/[.!?]+$/, "");
-  return sentence === "" ? undefined : demoCut(sentence, 52);
-};
-
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 
 type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
@@ -1473,25 +1438,6 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
   );
   if (owner !== undefined) {
     owner.lastActivityAt = stored.at;
-    if (stored.type === "assistant") {
-      const summary = demoSummary(stored.text);
-      if (summary !== undefined) owner.summary = summary;
-    }
-    if (
-      stored.type === "turn" &&
-      stored.state !== "started" &&
-      owner.nameSource === "default" &&
-      owner.id !== MAIN_THREAD_ID
-    ) {
-      const first = chatItems.find(
-        (entry) => entry.type === "user" && (entry as { threadId?: string }).threadId === owner.id,
-      );
-      const title = first?.type === "user" ? demoTitle(first.text) : undefined;
-      if (title !== undefined) {
-        owner.name = title;
-        owner.nameSource = "auto";
-      }
-    }
     publishThreads();
   }
   switch (stored.type) {
@@ -2015,7 +1961,6 @@ const seedThread = (
   archived = false,
 ): void => {
   const thread = addThread(name, new Date(Date.now() - daysAgo * 86_400_000).toISOString());
-  thread.nameSource = "auto";
   replyThread = thread.id;
   const turnId = `${thread.id}-seed`;
   const at = (minutes: number) =>
@@ -2267,7 +2212,6 @@ const threadRoutes: Route[] = [
       const thread = addThread(
         raw === undefined ? `Thread ${demoThreads.length}` : threadName(raw),
       );
-      thread.nameSource = raw === undefined ? "default" : "owner";
       publishThreads();
       return new JsonResult(201, thread);
     },
@@ -2278,7 +2222,6 @@ const threadRoutes: Route[] = [
     handler: ({ body, params }) => {
       const thread = topicThread(params?.id);
       thread.name = threadName((body as { name?: unknown } | undefined)?.name);
-      thread.nameSource = "owner";
       publishThreads();
       return thread;
     },

@@ -603,14 +603,6 @@ export interface CoordinatorThread {
   createdAt: string;
   lastActivityAt: string;
   archivedAt: string | null;
-  /**
-   * How the name was set (MET-1068): `default` ("Thread N"), `auto` (from the first owner
-   * message, after the first turn) or `owner` (a create with a name, or a rename). An older
-   * row has none; its "Thread N" name then reads as the default.
-   */
-  nameSource?: "default" | "auto" | "owner";
-  /** The latest reply's first sentence, at most 120 characters (MET-1068). */
-  summary?: string;
 }
 
 export interface CoordinatorThreadsView {

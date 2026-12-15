@@ -429,9 +429,6 @@ function RowState({ state }: { state: ThreadRowState }) {
   );
 }
 
-/** The row's second line until a reply sets it (an older thread has none). */
-const NO_SUMMARY = "No summary yet";
-
 function ThreadRow({
   thread,
   main,
@@ -496,7 +493,7 @@ function ThreadRow({
         onClick={onSelect}
         onKeyDown={onArrow}
         ref={item}
-        title={thread.summary === undefined ? thread.name : `${thread.name}\n${thread.summary}`}
+        title={thread.name}
         type="button"
       >
         <span className="flex min-w-0 items-center gap-1.5">
@@ -520,12 +517,10 @@ function ThreadRow({
           {rowTime(thread, now)}
         </span>
         <span
-          className="col-span-2 flex min-w-0 items-baseline gap-1.5 text-muted-foreground text-xs"
-          data-thread-summary=""
+          className="col-span-2 flex min-w-0 items-baseline text-muted-foreground text-xs"
+          data-thread-line=""
         >
           <RowState state={state} />
-          <span aria-hidden="true">·</span>
-          <span className="min-w-0 truncate">{thread.summary ?? NO_SUMMARY}</span>
         </span>
       </button>
     </li>
@@ -540,7 +535,7 @@ const ListSkeleton = () => (
           <Skeleton className="h-3.5" style={{ width: `${width}%` }} />
           <Skeleton className="h-3 w-8" />
         </span>
-        <Skeleton className="h-3" style={{ width: `${width + 20}%` }} />
+        <Skeleton className="h-3 w-14" />
       </li>
     ))}
   </ul>
@@ -872,8 +867,8 @@ function useNow(): Date {
 
 /**
  * The thread list as a sheet (MET-1068): the chat header keeps one line with a trigger that
- * names the open thread, and the trigger opens the same list (rows with their summary and
- * state) from the left edge. Rename and Archive sit at the sheet's foot; a rename edits the
+ * names the open thread, and the trigger opens the same list (rows with their state and
+ * last activity) from the left edge. Rename and Archive sit at the sheet's foot; a rename edits the
  * name in place of the trigger.
  */
 export function CoordinatorThreadMenu({

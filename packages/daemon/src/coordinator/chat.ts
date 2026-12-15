@@ -49,13 +49,7 @@ import {
   openThreadStore,
   type ThreadStore,
 } from "./chat-store.ts";
-import {
-  buildThreadBrief,
-  newThread,
-  openThreadIndex,
-  threadAfterItem,
-  threadName,
-} from "./chat-threads.ts";
+import { buildThreadBrief, newThread, openThreadIndex, threadName } from "./chat-threads.ts";
 import { agentForKind } from "./dispatch.ts";
 import { configOnHarness } from "./limits.ts";
 
@@ -2028,7 +2022,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     options.store ??
     openThreadStore({
       ...storeOptions,
-      onAppend: (item) => recordItem(item),
+      onAppend: (item) => recordActivity(item.at),
     });
   const ctl = resolveChatCtl(options);
   const main = createThreadChat({ ...options, store: mainStore }, ctl);
@@ -2097,7 +2091,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     const store = openThreadStore({
       ...storeOptions,
       threadId: id,
-      onAppend: (item) => recordItem(item, id),
+      onAppend: (item) => recordActivity(item.at, id),
     });
     const chat = createThreadChat(
       {
@@ -2142,24 +2136,6 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     void serialize(async () => {
       const row = find(id);
       await update({ ...row, lastActivityAt: at });
-    }).catch((error: unknown) =>
-      options.log(`coordinator chat: could not record activity: ${String(error)}`),
-    );
-  }
-
-  /**
-   * One stored item on its thread's row (MET-1068): the activity time, the reply summary,
-   * and the auto title after a default-named topic's first finished turn.
-   */
-  function recordItem(item: CoordinatorItem, id?: string): void {
-    void serialize(async () => {
-      const row = find(id);
-      const isMain = row.id === mainStore.meta.threadId;
-      const firstOwnerText = () => {
-        const items = isMain ? [] : (named.get(row.id)?.store.items ?? []);
-        return items.find((entry) => entry.type === "user")?.text;
-      };
-      await update(threadAfterItem(row, item, firstOwnerText, isMain));
     }).catch((error: unknown) =>
       options.log(`coordinator chat: could not record activity: ${String(error)}`),
     );
@@ -2240,7 +2216,6 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         const row = newThread(
           threadName(name === undefined ? `Thread ${rows.length}` : name),
           now().toISOString(),
-          name === undefined ? "default" : "owner",
         );
         try {
           await resolveNamed(row.id).store.load();
@@ -2255,7 +2230,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     renameThread(id, name) {
       return serialize(() => {
         const row = mutableThread(id);
-        return update({ ...row, name: threadName(name), nameSource: "owner" });
+        return update({ ...row, name: threadName(name) });
       });
     },
     archiveThread(id, archived) {

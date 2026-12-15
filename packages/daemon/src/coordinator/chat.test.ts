@@ -2101,28 +2101,3 @@ test("chat.history takes a number or a query object (MET-1025)", async () => {
   assert.equal(view.earlier, false);
   assert.equal((await h.chat.history(0)).earlier, undefined);
 });
-
-// MET-1068: a new thread takes a title from its first owner message after the first turn.
-test("a default-named thread takes its title and summary after the first turn", async () => {
-  const { home, repo } = await tempRoot();
-  const h = makeChat({ home, repo });
-  const topic = await h.chat.createThread();
-  assert.equal(topic.name, "Thread 1");
-  await h.chat.post({
-    threadId: topic.id,
-    text: "Why is the QA browser flaky? It failed twice today.",
-    idempotencyKey: "key-title-1",
-  });
-  const run = await waitFor(() => h.fake.runs[0]);
-  run.finish({ text: "The port was taken. I moved QA to a free port." });
-  await idle(h.chat);
-  const named = async () =>
-    (await h.chat.threads()).threads.find((thread) => thread.id === topic.id);
-  await waitForAsync(async () => (await named())?.nameSource === "auto", 2_000, "the title");
-  const titled = await named();
-  assert.ok(titled);
-  assert.equal(titled.name, "Why is the QA browser flaky");
-  assert.equal(titled.summary, "The port was taken.");
-  // The owner's rename wins, and a later turn never retitles it.
-  assert.equal((await h.chat.renameThread(topic.id, "QA port")).nameSource, "owner");
-});
