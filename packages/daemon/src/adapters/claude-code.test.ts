@@ -490,7 +490,7 @@ test("a resumed run adds --resume and keeps every isolation flag and the turn ca
   assert.equal(createClaudeCodeAdapter().canResume, true);
 });
 
-test("a live session reads stream-json from stdin, keeps the isolation flags and no tool limit (D-101)", () => {
+test("a live session reads stream-json from stdin, keeps the isolation flags and no tool limit (D-107)", () => {
   const dir = mkdtempSync(join(scratch, "live-"));
   const argv = claudeSessionArgs(
     {

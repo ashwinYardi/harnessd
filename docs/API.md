@@ -177,7 +177,7 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
   - `slotWait` (optional, MET-446) is `{ holders: string[] }`. It is set only while the Project waits for a Project slot (D-092). The daemon reads it from the scheduler's live admission view, not from the log. `holders` are the building Projects that hold the slots now. It is unset in setup, with no running loop, and once a slot is free: a raised `max_projects` clears it on the next snapshot. An old client ignores it.
   - The `studio` event carries the same snapshot. It is ephemeral and is sent only when the lanes, the merges or `slotWait` change: after a tick, a board read, a loop change, a change of the building Projects or a limits refresh.
 - **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations. Each line is a durable `log` event, so it has an SSE `id:` and replays after a reconnect.
-- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.reasoning`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question`, `coordinator.answer` and `coordinator.notice`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`, the chat's streamed `coordinator.delta`, `coordinator.usage` and `coordinator.progress`, and `recheck`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. A delta with `kind: "reasoning"` (D-083) streams reasoning text; its `id` names the block. The finished block is the durable `coordinator.reasoning` item (`type: "reasoning"`, `text`, optional `headline`), one per block, and a reconnect replays only those. `coordinator.usage` (`turnId`, `input`, `output`) carries the running turn's token totals, cached tokens left out; it is never stored. `coordinator.progress` (D-101) is a quiet subagent call's live progress: `{ "turnId", "callId", "tool", "elapsedMs", "idleMs" }`, never stored. A stored tool item may carry `kind`, `label`, `todos` and `parentId` (D-083); an old item has none and reads as kind `other`. A user item may carry `delivery` (`steered` or `queued`) and a turn item may carry `origin: "background"` (D-101); an old item has neither. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect. `recheck` (MET-399) is one fact of a running harness Recheck, `{ "harness", "fact", "state", "detail", "changed" }`, sent as the fact finishes; it is live only, never stored or replayed, and the Recheck route's answer is the record.
+- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.reasoning`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question`, `coordinator.answer` and `coordinator.notice`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`, the chat's streamed `coordinator.delta`, `coordinator.usage` and `coordinator.progress`, and `recheck`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. A delta with `kind: "reasoning"` (D-083) streams reasoning text; its `id` names the block. The finished block is the durable `coordinator.reasoning` item (`type: "reasoning"`, `text`, optional `headline`), one per block, and a reconnect replays only those. `coordinator.usage` (`turnId`, `input`, `output`) carries the running turn's token totals, cached tokens left out; it is never stored. `coordinator.progress` (D-107) is a quiet subagent call's live progress: `{ "turnId", "callId", "tool", "elapsedMs", "idleMs" }`, never stored. A stored tool item may carry `kind`, `label`, `todos` and `parentId` (D-083); an old item has none and reads as kind `other`. A user item may carry `delivery` (`steered` or `queued`) and a turn item may carry `origin: "background"` (D-107); an old item has neither. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect. `recheck` (MET-399) is one fact of a running harness Recheck, `{ "harness", "fact", "state", "detail", "changed" }`, sent as the fact finishes; it is live only, never stored or replayed, and the Recheck route's answer is the record.
 
   On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
 
@@ -255,9 +255,9 @@ curl -s -X POST -H 'content-type: application/json' \
 # {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
 ```
 
-## Coordinator chat routes (D-074, D-099, D-101)
+## Coordinator chat routes (D-074, D-099, D-107)
 
-Coordinator chat uses one live harness session per thread in the owner's checkout (D-101).
+Coordinator chat uses one live harness session per thread in the owner's checkout (D-107).
 Two threads run turns at the same time. The wire types live in `packages/shared/src/api.ts`.
 The same routes are available under `/api/projects/<name>/coordinator`. POSTs use JSON and
 the ordinary body size limit.
@@ -297,7 +297,7 @@ stop and state to use Main, or pass its id explicitly. An unknown id is 404
 - **POST messages.** `text` is 1 to 32 KiB after trimming; `idempotencyKey` is 8 to 128
   characters. The answer comes once the user message is durable and the turn is queued;
   the reply streams on `/api/events`, never in this response. A message sent while a turn
-  runs is accepted, never refused (D-101). A live Claude Code session takes it on stdin and
+  runs is accepted, never refused (D-107). A live Claude Code session takes it on stdin and
   the answer carries `delivery: "steered"`; otherwise the daemon holds it in the thread and
   sends it when the turn ends, with `delivery: "queued"`. A fresh message starts a turn and
   is `steered`. The user item stores the same optional `delivery` field. Each thread admits
@@ -340,7 +340,7 @@ stop and state to use Main, or pass its id explicitly. An unknown id is 404
     400 `invalid_body`.
   - Tool results come back as stored, with no truncation.
 - **POST stop.** Targets the selected thread's running turn. On a live session it interrupts
-  the turn and keeps the process and session alive (D-101): the Claude Code control request
+  the turn and keeps the process and session alive (D-107): the Claude Code control request
   or SIGINT, Codex `turn/interrupt`, the OpenCode interrupt route. If no interrupt works and
   the turn has no open background task, the turn's process tree is killed and the session id
   is kept (D-048). Before the
@@ -359,13 +359,13 @@ stop and state to use Main, or pass its id explicitly. An unknown id is 404
   installation, and it writes no history line and starts no harness run.
 - **Compaction.** A live session uses the harness's own compaction (Claude Code
   auto-compaction), and the harness compaction event is written as a `compaction` item
-  without dropping the session (D-101). The per-turn transport keeps the D-074 rule: after
+  without dropping the session (D-107). The per-turn transport keeps the D-074 rule: after
   a turn whose last usage event is at or over 150,000 context tokens (input plus cache read
   plus cache write), the chat runs a summary turn, writes a `compaction` item and drops the
   session id. The next message starts cold with the base prompt plus that thread's summary.
   The first turn of a new or reopened named thread gets a brief from the board, open
   question cards, recent decisions and Project preferences.
-- **Live sessions (D-101).** Claude Code runs one long-lived stream-json process per thread,
+- **Live sessions (D-107).** Claude Code runs one long-lived stream-json process per thread,
   started on the thread's first turn and kept between turns. A turn ends on the harness's
   `result` event, never on process exit; a foreground subagent keeps its turn open. A
   message during a turn reaches the live process as a user message on stdin (`steered`), or

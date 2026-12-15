@@ -114,7 +114,7 @@ test("a turn does not end while a subagent call is open, and nothing signals the
   const opened = await open("two-subagents");
   await opened.session.send("run two agents");
   // The first agent hands back first; its tool_result and the turn result arrive while the
-  // second Task call is still open (D-101).
+  // second Task call is still open (D-107).
   await waitFor(
     () =>
       opened.events.some(

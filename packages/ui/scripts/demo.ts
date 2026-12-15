@@ -19,7 +19,7 @@
 // turns and 6 compactions. POST /api/demo/long-stream plays a scripted reply into it, a
 // stream of coordinator.delta events over about 12 s, so a Performance trace can record
 // it. --long-stream plays it 3 s after the start and then every 30 s.
-// The chat follows D-101 (MET-1055): a message sent while its thread's turn runs is steered
+// The chat follows D-107 (MET-1055): a message sent while its thread's turn runs is steered
 // into it, and a message for another thread is queued and starts when the turn ends.
 // --states adds one Project per view state (MET-1067): state-loading, state-empty,
 // state-error, state-needs-you, state-blocked and state-limited. Each state shot opens from
@@ -1999,9 +1999,9 @@ if (!empty) {
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
 let liveTurn: { turnId: string; cancelled: boolean } | undefined;
 let chatBusy = false;
-/** The running turn's id, so a message sent during it is steered into it (D-101). */
+/** The running turn's id, so a message sent during it is steered into it (D-107). */
 let runningTurnId: string | undefined;
-/** Messages for another thread, held until the running turn ends (D-101 `queued`). */
+/** Messages for another thread, held until the running turn ends (D-107 `queued`). */
 const queuedSends: { threadId: string; turnId: string; text: string }[] = [];
 /** A turn ended: no thread runs, and new items go to Main again. A queued send starts next. */
 const endThreadTurn = (): void => {
@@ -2325,7 +2325,7 @@ const chatRoutes: Route[] = [
       if (thread.archivedAt !== null) {
         throw new HttpError(409, "archived", "This thread is archived. Unarchive it first.");
       }
-      // D-101: a message during a turn is accepted, never refused (scripts/demo-chat.ts).
+      // D-107: a message during a turn is accepted, never refused (scripts/demo-chat.ts).
       const admission = admitDemoMessage(
         chatBusy && runningTurnId !== undefined && runningThread !== null
           ? { threadId: runningThread, turnId: runningTurnId }

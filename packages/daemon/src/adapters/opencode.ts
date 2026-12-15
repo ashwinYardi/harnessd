@@ -76,7 +76,7 @@ export function openCodeArgs(task: Task, options: OpenCodeOptions = {}): string[
 export const OPENCODE_MODELS = ["models", "--standalone"] as const;
 
 /**
- * MET-1054: the argv for one thread's live `opencode serve` (D-101). OpenCode 2.5.1 rejects
+ * MET-1054: the argv for one thread's live `opencode serve` (D-107). OpenCode 2.5.1 rejects
  * `serve --standalone` ("Unrecognized flag"); a serve process is already private, so the
  * private server is the subcommand itself on a loopback port.
  */

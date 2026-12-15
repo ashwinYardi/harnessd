@@ -56,10 +56,10 @@ The adapter reads the model list from `claude --help` (model kind `claude-help`)
 | Web search (WebSearch) | yes | yes | works | Recorded chat turn `daemon/test/fixtures/claude/chat-websearch-agent.jsonl`, replayed by `daemon/src/coordinator/chat.test.ts`: "a Claude Code chat turn that runs WebSearch and a subagent stores both calls (D-076)" | |
 | Web fetch (WebFetch) | yes | yes | works | The same recorded turn lists WebFetch in its tools. The chat argv has no tool limit: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
 | Subagents (Agent tool) | yes | yes | works | The recorded turn above runs the Agent tool. | |
-| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own live process (D-101). | |
-| Steering a running turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a live session starts once, keeps the process, and continues the same session"; `daemon/src/coordinator/chat.test.ts`: "a message during a live turn is steered to the running process (D-101)". A message on stdin reaches the live session; a message it cannot take is queued. | |
-| Background subagents report after the turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a background task reports into the thread after the turn ends, in its own turn"; `daemon/src/coordinator/chat.test.ts`: "a background task reports into the thread after the turn, as a background turn (D-101)". | |
-| Live subagent rows (elapsed and quiet time) | n/a | yes | works | The `coordinator.progress` event is emitted while a subagent is open: `daemon/src/coordinator/chat-session.test.ts`: "a quiet subagent is progress, not a stall" and `daemon/src/coordinator/chat.test.ts`: "a quiet subagent's progress reaches the stream and does not end the turn (D-101)". The chat view's row is the frontend part (MET-1043). | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-107)". Each thread keeps its own live process (D-107). | |
+| Steering a running turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a live session starts once, keeps the process, and continues the same session"; `daemon/src/coordinator/chat.test.ts`: "a message during a live turn is steered to the running process (D-107)". A message on stdin reaches the live session; a message it cannot take is queued. | |
+| Background subagents report after the turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a background task reports into the thread after the turn ends, in its own turn"; `daemon/src/coordinator/chat.test.ts`: "a background task reports into the thread after the turn, as a background turn (D-107)". | |
+| Live subagent rows (elapsed and quiet time) | n/a | yes | works | The `coordinator.progress` event is emitted while a subagent is open: `daemon/src/coordinator/chat-session.test.ts`: "a quiet subagent is progress, not a stall" and `daemon/src/coordinator/chat.test.ts`: "a quiet subagent's progress reaches the stream and does not end the turn (D-107)". The chat view's row is the frontend part (MET-1043). | |
 | Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/coordinator/worktree-sync.test.ts`: "an agent's skills key narrows the role skill set and never widens it (MET-343)" | |
 | MCP servers | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a worktree's run files go in with --settings and --mcp-config (MET-286)". The chat gets every server in the repo's `.mcp.json`. | |
 | Images: read an image file in the repo | yes | yes | works | The Read tool reads image files. Same toolset test as Shell. | |
@@ -82,7 +82,7 @@ The adapter reads the model list from one `codex app-server` call (model kind
 `codex-app-server`). The call sends one `model/list` request on stdin, and the process stops
 after the answer (D-032, D-002). When a model names its own effort levels, those levels win.
 
-A live thread runs one `codex app-server` per thread (D-101): `thread/start`, or `thread/resume`
+A live thread runs one `codex app-server` per thread (D-107): `thread/start`, or `thread/resume`
 when the sidecar holds a session id, then `turn/start`. A message during a turn is `turn/steer`;
 stop is `turn/interrupt`. A turn ends on `turn/completed`, never on process exit.
 
@@ -99,7 +99,7 @@ the owner's config and rules never load.
 | Web search | yes | yes | works | The `tools.jsonl` fixture holds a `web_search` item. `daemon/src/adapters/codex.test.ts`: "tool calls, file edits and usage totals map to tool and usage events" | |
 | Web fetch | yes | yes | works | Codex has no separate fetch tool. It fetches through the shell, with full network access (D-077). Proof: same test as Shell. | |
 | Subagents | yes | yes | works | Command: `codex features list` on 0.177.4 shows `multi_agent` on by default. The run loads no owner config, so the default applies. | |
-| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own app-server (D-101). | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-107)". Each thread keeps its own app-server (D-107). | |
 | Steering a running turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex live session steers a message and ends the turn on turn/completed (MET-1054)"; `daemon/src/coordinator/chat.test.ts`: "a message during a Codex live turn answers delivery steered (MET-1054)". `turn/steer` carries the message; a refused steer answers false and the message is queued for the next turn (`chat.test.ts`: "a Codex message the app-server refuses to steer is queued and runs as the next turn (MET-1054 R1)"). | |
 | Interrupt a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex interrupt ends the turn with turn/interrupt and keeps the process (MET-1054)". The app-server stays alive. | |
 | Harness compaction | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex compaction event is a compaction record and the session stays live (MET-1054)". `thread/compacted` and the `contextCompaction` item become one compaction item. | |
@@ -126,7 +126,7 @@ OpenCode lists models with `opencode models` (model kind `cli`). OpenCode has no
 effort list. The `#variant` suffix of the model picks the effort (D-036), so the menus show no
 effort menu for OpenCode.
 
-A live thread runs one `opencode serve --port 0` per thread (D-101) with a fresh
+A live thread runs one `opencode serve --port 0` per thread (D-107) with a fresh
 `OPENCODE_CONFIG_DIR`, the D-036 isolation env and the D-038 allow table. It creates one
 session, sends turns through `POST /api/session/:id/prompt`, stops with
 `POST /api/session/:id/interrupt`, and follows the `/api/event` stream. A turn ends on
@@ -143,7 +143,7 @@ opencode serve`); a `serve` process is already the private server, so the live s
 | Web search (websearch) | yes | yes | works | `daemon/src/sync/generate.test.ts`: "OpenCode sync generates fixed builder permissions and a Web Search provider". The chat gets no inline deny: same test as Shell. | |
 | Web fetch (webfetch) | yes | yes | works | The chat gets no inline deny, so webfetch is on. Same test as Shell. Only a read-only loop run denies it: "a readOnly task denies edit, bash and the other write tools inline (MET-219)" | |
 | Subagents (task) | yes | yes | works | The chat gets no inline deny, so task is on. Same proof as Web fetch. | |
-| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own serve process (D-101). | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-107)". Each thread keeps its own serve process (D-107). | |
 | Queue a message during a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode live session ends a turn on session.idle and queues a message during it (MET-1054)"; `daemon/src/coordinator/chat.test.ts`: "a message during an OpenCode live turn answers delivery queued (MET-1054)". The prompt route gets `delivery: "queue"`. | |
 | Interrupt a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode interrupt uses the interrupt route and keeps the server (MET-1054)". The server stays alive. | |
 | Harness compaction | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode compaction event is a compaction record and the server stays live (MET-1054)". `session.compaction.ended` becomes one compaction item. | |

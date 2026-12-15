@@ -319,7 +319,7 @@ export const QUIET_AFTER_MS = 60_000;
 
 /**
  * The live subagent's quiet line (MET-1055): "No output for 3 min" once it wrote nothing for
- * a minute. The chat's stall watchdog never stops a turn with an open subagent (D-101), so
+ * a minute. The chat's stall watchdog never stops a turn with an open subagent (D-107), so
  * this line is the owner's progress signal, not a warning that the turn will end.
  */
 export function quietText(lastOutput: number | undefined, now: number): string | undefined {

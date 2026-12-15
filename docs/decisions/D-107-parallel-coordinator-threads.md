@@ -1,4 +1,4 @@
-# D-101 Coordinator threads run in parallel on live harness sessions
+# D-107 Coordinator threads run in parallel on live harness sessions
 
 Status: accepted (MET-1053 and MET-1054, part of MET-1043). Amends
 [D-074](D-074-coordinator-chat.md) (one turn at a time, 409 `busy`, one CLI

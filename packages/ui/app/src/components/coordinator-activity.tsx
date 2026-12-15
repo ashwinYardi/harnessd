@@ -55,7 +55,7 @@ const ROW =
   "transition-[background-color,scale] duration-(--dur-hover) ease-(--ease-out) hover:bg-muted active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100";
 
 /**
- * The daemon's live progress for quiet subagents (D-101, MET-1055), by call id: when the
+ * The daemon's live progress for quiet subagents (D-107, MET-1055), by call id: when the
  * harness last sent anything, from the `coordinator.progress` event's idle time. The row
  * takes the later of this and its own items' times, so either source can shorten the quiet.
  */
@@ -494,7 +494,7 @@ export function ThinkingFold({
   const elapsed = formatElapsed(Number.isFinite(startedAt) ? (now - startedAt) / 1000 : 0);
   const tokens = tokenText(item.usage);
   const count = callCountText(entries);
-  // D-101: a turn the harness started by itself (a task result) has no owner message above.
+  // D-107: a turn the harness started by itself (a task result) has no owner message above.
   const origin = item.timing?.origin === "background" && (
     <span className="shrink-0" data-slot="activity-origin">
       Started by the harness

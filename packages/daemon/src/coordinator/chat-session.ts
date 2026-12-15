@@ -1,10 +1,10 @@
-// One live harness session per coordinator thread (D-101): a Claude Code stream-json process,
+// One live harness session per coordinator thread (D-107): a Claude Code stream-json process,
 // a Codex app-server, or an OpenCode serve server. The process is started on the thread's first
 // turn and kept between turns, so two threads run turns at the same time, a message during a
 // turn is steered or queued, and a background task outlives the turn and reports into the
 // thread.
 //
-// A turn ends on the harness's own turn-complete event, never on process exit (D-101): the
+// A turn ends on the harness's own turn-complete event, never on process exit (D-107): the
 // Claude Code `result`, the Codex `turn/completed`, or the OpenCode `session.idle`. A process
 // that exits on its own between turns is a lost session: the next turn starts it again with
 // --resume, thread/resume or the stored OpenCode session id.
@@ -58,7 +58,7 @@ export const CHAT_SESSION_INTERRUPT_GRACE_MS = 2_000;
 /** How long a harness-started turn may stay quiet with no open call before it is recorded. */
 export const CHAT_SESSION_BACKGROUND_SETTLE_MS = 2_000;
 
-/** One subagent progress line: enough for the row to show elapsed and quiet time (D-101). */
+/** One subagent progress line: enough for the row to show elapsed and quiet time (D-107). */
 export interface ChatSessionProgress {
   callId: string;
   tool: string;
@@ -118,7 +118,7 @@ export interface ChatSessionOptions {
   log: (line: string) => void;
 }
 
-/** The live session the chat drives. One per thread (D-101). */
+/** The live session the chat drives. One per thread (D-107). */
 export interface ChatSession {
   /** True while the harness process is alive. */
   live(): boolean;
@@ -136,7 +136,7 @@ export interface ChatSession {
   stop(): Promise<void>;
   /** True while an owner or harness-started turn runs. */
   busy(): boolean;
-  /** True while a task a turn launched in the background is still running (D-101). */
+  /** True while a task a turn launched in the background is still running (D-107). */
   backgroundOpen(): boolean;
   /** When the oldest running background task started, if any. */
   backgroundSince(): number | undefined;
@@ -150,7 +150,7 @@ interface OpenCall {
   input: unknown;
   /** The D-083 kind fields, kept for the interrupted settle. */
   meta: EventToolMeta;
-  /** A foreground subagent keeps its turn open (D-101). */
+  /** A foreground subagent keeps its turn open (D-107). */
   subagent: boolean;
   /** A background call may outlive the turn and blocks the idle reap. */
   background: boolean;
@@ -221,7 +221,7 @@ export function taskIdFromText(text: string): string | undefined {
 
 /**
  * The task notification Claude Code sends when a background task finishes or fails after
- * its turn ended. The launch tool_result is only a confirmation; this is the report (D-101).
+ * its turn ended. The launch tool_result is only a confirmation; this is the report (D-107).
  */
 export function taskNotification(raw: string): { taskId?: string } | undefined {
   if (!/task[_-]notification/i.test(raw)) return undefined;
@@ -229,7 +229,7 @@ export function taskNotification(raw: string): { taskId?: string } | undefined {
   return taskId === undefined ? {} : { taskId };
 }
 
-/** Turns one stream-json line into adapter events and tracks the turn lifecycle (D-101). */
+/** Turns one stream-json line into adapter events and tracks the turn lifecycle (D-107). */
 class ClaudeChatSession implements ChatSession {
   readonly #options: ChatSessionOptions;
   readonly #parser: StreamJsonParser;
@@ -352,7 +352,7 @@ class ClaudeChatSession implements ChatSession {
   async send(text: string): Promise<boolean> {
     const child = this.#child;
     if (child === undefined || child.stdin === null || !child.stdin.writable) return false;
-    // Claude Code stream-json input: one user message per line (D-101).
+    // Claude Code stream-json input: one user message per line (D-107).
     const line = JSON.stringify({
       type: "user",
       message: { role: "user", content: [{ type: "text", text }] },
@@ -383,7 +383,7 @@ class ClaudeChatSession implements ChatSession {
       timer.unref();
     });
     try {
-      // The docs: SIGINT ends the turn; SIGTERM leaves it unfinished (D-101).
+      // The docs: SIGINT ends the turn; SIGTERM leaves it unfinished (D-107).
       child.kill("SIGINT");
     } catch {
       return false;
@@ -559,7 +559,7 @@ class ClaudeChatSession implements ChatSession {
         this.#open.delete(event.id);
         if (call?.background === true) {
           // Claude Code settles a background call at launch with a confirmation. The task
-          // keeps running; only its task notification ends it (D-101).
+          // keeps running; only its task notification ends it (D-107).
           const taskId = taskIdFromText(event.result ?? "");
           if (taskId !== undefined) call.taskId = taskId;
         } else {
@@ -672,7 +672,7 @@ class ClaudeChatSession implements ChatSession {
     this.#stallTimer.unref();
   }
 
-  /** A quiet subagent is progress, not a stall (D-101). A quiet turn with no subagent stops. */
+  /** A quiet subagent is progress, not a stall (D-107). A quiet turn with no subagent stops. */
   #stall(stallMs: number): void {
     const idleMs = Math.max(stallMs, Date.now() - this.#last);
     const quiet = [...this.#open.values()].filter((call) => call.subagent || call.background);
@@ -794,7 +794,7 @@ function codexToolStatus(value: unknown): ToolCallStatus {
 }
 
 /**
- * One thread's live `codex app-server` (D-101). It keeps the JSON-RPC process between turns:
+ * One thread's live `codex app-server` (D-107). It keeps the JSON-RPC process between turns:
  * `thread/start` or `thread/resume`, then `turn/start`; a message during a turn is
  * `turn/steer`, and stop is `turn/interrupt`. A turn ends on `turn/completed`, never on exit.
  */
@@ -931,7 +931,7 @@ class CodexChatSession implements ChatSession {
     if (this.#child === undefined) return Promise.resolve(false);
     if (this.#phase === "idle") this.#beginOwner();
     // The delivery outcome decides whether the chat records the message as steered or
-    // queues it for the next turn (D-101). Sends run one after another so a steer sees the
+    // queues it for the next turn (D-107). Sends run one after another so a steer sees the
     // turn the previous send started.
     const delivery = this.#deliveries.then(() => this.#deliver(text));
     const settled = delivery.then(
@@ -1614,7 +1614,7 @@ class CodexChatSession implements ChatSession {
   }
 }
 
-/** Opens one live Codex app-server for a thread (D-101). */
+/** Opens one live Codex app-server for a thread (D-107). */
 export function createCodexChatSession(options: ChatSessionOptions): ChatSession {
   return new CodexChatSession(options);
 }
@@ -1643,7 +1643,7 @@ function openCodeContent(value: unknown): string {
 }
 
 /**
- * One thread's live `opencode serve` (D-101). The server starts on the first turn and stays;
+ * One thread's live `opencode serve` (D-107). The server starts on the first turn and stays;
  * `POST /api/session/:id/prompt` starts or queues a turn, `POST /api/session/:id/interrupt`
  * stops one, and the event stream's `session.idle` ends the turn.
  */
@@ -1682,7 +1682,7 @@ class OpenCodeChatSession implements ChatSession {
     return this.#child !== undefined;
   }
 
-  /** OpenCode queues a message sent during a turn through the prompt route (D-101). */
+  /** OpenCode queues a message sent during a turn through the prompt route (D-107). */
   steersWhileBusy(): boolean {
     return false;
   }
@@ -1789,7 +1789,7 @@ class OpenCodeChatSession implements ChatSession {
   async interrupt(): Promise<boolean> {
     if (this.#phase === "idle") return true;
     // Install the completion signal before the POST: the interrupt's execution.interrupted
-    // and session.idle events can arrive before the HTTP answer (D-101).
+    // and session.idle events can arrive before the HTTP answer (D-107).
     const done = new Promise<boolean>((resolve) => {
       this.#turnDone = () => resolve(true);
       const timer = setTimeout(() => resolve(false), this.#options.interruptGraceMs ?? 2_000);
@@ -1860,7 +1860,7 @@ class OpenCodeChatSession implements ChatSession {
     try {
       await this.#openSession();
       // Ready waits for the SSE subscription: a prompt sent before it exists can lose
-      // execution, text and session.idle events (D-101).
+      // execution, text and session.idle events (D-107).
       await new Promise<void>((resolve, reject) => {
         void this.#streamEvents({ resolve, reject });
       });
@@ -2381,12 +2381,12 @@ class OpenCodeChatSession implements ChatSession {
   }
 }
 
-/** Opens one live OpenCode serve process for a thread (D-101). */
+/** Opens one live OpenCode serve process for a thread (D-107). */
 export function createOpenCodeChatSession(options: ChatSessionOptions): ChatSession {
   return new OpenCodeChatSession(options);
 }
 
-/** Opens one live Claude Code session for a thread (D-101). */
+/** Opens one live Claude Code session for a thread (D-107). */
 export function createClaudeChatSession(options: ChatSessionOptions): ChatSession {
   return new ClaudeChatSession(options);
 }

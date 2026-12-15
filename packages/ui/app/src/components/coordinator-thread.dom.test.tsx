@@ -922,7 +922,7 @@ test("a running turn shows Stop, and Stop posts the turn id; the echo confirms t
   await render(<CoordinatorThread />);
   await flush();
 
-  // A turn with no end record runs: the composer stays on (D-101, MET-1055), Stop shows in
+  // A turn with no end record runs: the composer stays on (D-107, MET-1055), Stop shows in
   // the header, the avatar rings.
   const field = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
   expect(field?.disabled).toBe(false);

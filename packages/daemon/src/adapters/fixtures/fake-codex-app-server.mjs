@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Stand-in for a live `codex app-server` in the coordinator chat tests (D-101, MET-1054).
+// Stand-in for a live `codex app-server` in the coordinator chat tests (D-107, MET-1054).
 // It speaks newline-delimited JSON-RPC on stdin/stdout and keeps the process alive between
 // turns. A turn ends with `turn/completed`, not with the process exiting.
 //

@@ -1372,12 +1372,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
       adapters: () => runningAdapters() ?? unit.setupAdapters,
-      // D-101: the live sessions keep the chat's approval mode and each harness's binary.
+      // D-107: the live sessions keep the chat's approval mode and each harness's binary.
       permissionMode: deps.permissionMode,
       ...(ownerClaudeBin === undefined ? {} : { claudeBin: ownerClaudeBin }),
       ...(ownerCodexBin === undefined ? {} : { codexBin: ownerCodexBin }),
       ...(ownerOpenCodeBin === undefined ? {} : { opencodeBin: ownerOpenCodeBin }),
-      // D-101: each harness gets its own live transport. A test that injects its own adapter
+      // D-107: each harness gets its own live transport. A test that injects its own adapter
       // keeps the per-turn transport, so its fake run is the one that answers.
       session: (sessionOptions) => {
         const adapters = runningAdapters() ?? unit.setupAdapters;

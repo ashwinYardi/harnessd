@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { writeFileSync } from "node:fs";
-// Stand-in for one thread's live `opencode serve` (D-101, MET-1054). It serves the v2 API the
+// Stand-in for one thread's live `opencode serve` (D-107, MET-1054). It serves the v2 API the
 // daemon uses: POST /api/session, POST /api/session/:id/prompt, POST
 // /api/session/:id/interrupt and the GET /api/event stream. A turn ends on session.idle.
 //
