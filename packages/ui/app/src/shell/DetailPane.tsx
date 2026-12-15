@@ -83,11 +83,11 @@ function useMatches(query: string): boolean {
   return matches;
 }
 
-// motion.md, Detail pane: slides 16 px, a 260 ms slide and a 180 ms fade; the exit is faster.
-// The floating panel leaves the same way: it slides 16 px back and fades at the 180 ms base
-// token on ease-out (MET-1067), so Esc and the close button never cut the pane away.
+// motion.md, Detail pane: slides 16 px in 260 ms (--dur-view) and fades in 180 ms (--dur-base)
+// on --ease-out. The floating panel's exit keeps the same pair (MET-1067, QA C2), so Esc and
+// the close button never cut the pane away and the slide stays the last motion to settle.
 const PANEL_EXIT =
-  "animate-[pane-slide-out_var(--dur-base)_var(--ease-out)_both,pane-fade-out_var(--dur-base)_var(--ease-out)_both]";
+  "animate-[pane-slide-out_var(--dur-view)_var(--ease-out)_both,pane-fade-out_var(--dur-base)_var(--ease-out)_both]";
 const SHEET_MOTION =
   "transition-[translate,opacity] [transition-duration:var(--dur-view),var(--dur-base)] ease-(--ease-out) data-ending-style:translate-x-4 data-ending-style:opacity-0 data-ending-style:[transition-duration:var(--dur-base)] data-starting-style:translate-x-4 data-starting-style:opacity-0";
 

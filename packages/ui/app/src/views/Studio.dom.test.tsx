@@ -31,6 +31,7 @@ const AGENTS = {
           startedAt: ago(14 * minute),
           budgetMs: 30 * minute,
           tokens: 412_000,
+          lastAction: "Edit packages/ui/app/src/views/Studio.tsx",
           stopping: false,
         },
       ],
@@ -434,7 +435,7 @@ test("the clean day shows two happy faces and one true sentence from real counts
   );
 });
 
-test("each lane stands on its stop: a teammate when a run holds it, the pending mark when none does", async () => {
+test("each lane is one dense row with a status mark, title, stage in words, time and its small avatar", async () => {
   await renderStudio();
   expect(qa('[data-slot="studio-lane"]').map((l) => l.getAttribute("data-lane"))).toEqual([
     "MET-50",
@@ -442,24 +443,74 @@ test("each lane stands on its stop: a teammate when a run holds it, the pending 
     "MET-38",
     "MET-36",
   ]);
+  // The old 5-column stage table is gone: there are no stop header columns or tracks.
+  expect(q('[data-slot="studio-in-flight"] .studio-station')).toBeNull();
+  expect(qa('[data-slot="studio-lane"] [data-slot="studio-track"]')).toHaveLength(0);
   const building = lane("MET-40");
   expect(building?.getAttribute("data-stop")).toBe("build");
-  expect(building?.querySelector('[data-slot="studio-actor"]')).not.toBeNull();
-  expect(building?.querySelector('[data-stop="plan"]')?.getAttribute("data-state")).toBe("done");
-  expect(building?.querySelector('[data-stop="plan"]')?.textContent).toContain("3m");
-  expect(building?.textContent).toContain("14m · 412k tok");
+  expect(building?.getAttribute("data-status")).toBe("working");
+  expect(
+    building?.querySelector('[data-slot="studio-status-mark"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(building?.querySelector('[data-slot="studio-status-mark"] svg')).not.toBeNull();
+  expect(building?.querySelector('[data-slot="studio-lane-title"]')?.textContent).toBe(
+    "Board API reads open issues from Linear",
+  );
+  expect(building?.querySelector('[data-slot="studio-lane-stage"]')?.textContent).toBe("Build");
+  expect(building?.querySelector('[data-slot="studio-lane-time"]')?.textContent).toBe("14m");
+  expect(building?.querySelector('[data-slot="studio-lane-tokens"]')?.textContent).toBe("412k tok");
+  const avatar = building?.querySelector('[data-slot="agent-avatar"]');
+  expect(avatar?.getAttribute("data-state")).toBe("working");
+  expect(avatar?.className).toContain("size-7");
+  // A lane with no agent shows the pending mark in the avatar slot and still names its stage.
   const waiting = lane("MET-38");
-  expect(waiting?.querySelector('[data-slot="studio-actor"]')).toBeNull();
+  expect(waiting?.getAttribute("data-status")).toBe("waiting");
+  expect(waiting?.querySelector('[data-slot="agent-avatar"]')).toBeNull();
   expect(waiting?.querySelector('[data-slot="studio-pending"]')).not.toBeNull();
-  // A stop with no recorded entry shows no time.
-  expect(waiting?.querySelector('[data-stop="plan"]')?.textContent).toBe("");
+  expect(waiting?.querySelector('[data-slot="studio-lane-stage"]')?.textContent).toBe("QA");
+  expect(waiting?.querySelector('[data-slot="studio-lane-word"]')?.textContent).toBe(
+    "Waiting to merge",
+  );
+});
+
+test("In flight rows are focusable: Space peeks at the last action without leaving the page (QA C1)", async () => {
+  await renderStudio();
+  const row = lane("MET-40")?.querySelector<HTMLButtonElement>('[data-slot="studio-lane-row"]');
+  expect(row?.tagName).toBe("BUTTON");
+  expect(row?.getAttribute("type")).toBe("button");
+  expect(row?.getAttribute("aria-expanded")).toBe("false");
+  expect(lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]')).toBeNull();
+  row?.focus();
+  expect(document.activeElement).toBe(row);
+  const pressSpace = async () => {
+    await act(async () => {
+      row?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+  await pressSpace();
+  expect(row?.getAttribute("aria-expanded")).toBe("true");
+  const peek = lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]');
+  expect(peek?.textContent).toContain("Last action");
+  expect(peek?.textContent).toContain("Edit packages/ui/app/src/views/Studio.tsx");
+  // The peek stays on Studio; it opens no pane and changes no route.
+  expect(location.hash).toBe("");
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  await pressSpace();
+  expect(row?.getAttribute("aria-expanded")).toBe("false");
+  expect(lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]')).toBeNull();
 });
 
 test("a held lane shows when it resumes, with the hold lamp and a word", async () => {
   await renderStudio();
   const word = lane("MET-50")?.querySelector('[data-slot="studio-lane-word"]');
   expect(word?.textContent).toBe("Held until 09:50");
-  expect(word?.querySelector('[aria-hidden="true"]')?.className).toContain("border-warning");
+  const mark = lane("MET-50")?.querySelector('[data-slot="studio-status-mark"]');
+  expect(mark?.getAttribute("data-state")).toBe("limited");
+  expect(mark?.className).toContain("border-warning");
+  expect(mark?.querySelector("svg")).not.toBeNull();
   expect(
     lane("MET-50")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("limited");
@@ -683,10 +734,10 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   expect(lane("MET-40")?.hasAttribute("data-grow")).toBe(false);
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
   expect(lane("MET-38")?.hasAttribute("data-advance")).toBe(false);
-  // The actor stands on the new stop; the CSS transition carries it there.
-  expect(lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-actor"]')?.style.left).toBe(
-    "calc(10% + 2 * 20%)",
-  );
+  // The lane's progress rule advances to the new stop; the CSS transition carries it.
+  expect(
+    lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-lane-fill"]')?.style.width,
+  ).toBe("50%");
   expect(lane("MET-50")).toBeNull();
   expect(finishedRows()[0]?.textContent).toContain("MET-50");
   expect(finishedRows()[0]?.hasAttribute("data-new")).toBe(true);

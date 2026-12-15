@@ -685,7 +685,7 @@ test("a card click opens the detail pane, and Esc closes it and returns focus", 
   expect(document.activeElement).toBe(opener);
 });
 
-test("Esc slides the desktop pane out at the base token before it leaves (QA C3)", async () => {
+test("Esc slides the desktop pane out for 260 ms and fades for 180 ms on ease-out (QA C2/C3)", async () => {
   await renderBoard();
   await act(async () => {
     q<HTMLButtonElement>('button[data-opener="MET-41"]')?.click();
@@ -700,7 +700,12 @@ test("Esc slides the desktop pane out at the base token before it leaves (QA C3)
   expect(leaving).not.toBeNull();
   expect(leaving?.hasAttribute("inert")).toBe(true);
   expect(leaving?.getAttribute("aria-hidden")).toBe("true");
-  expect(leaving?.className).toContain("pane-slide-out_var(--dur-base)_var(--ease-out)_both");
+  // motion.md: the exit keeps the entrance's 260 ms slide (--dur-view) and 180 ms fade
+  // (--dur-base), both on --ease-out, so the browser reports 260 ms and 180 ms (QA C2).
+  expect(css).toMatch(/--dur-view:\s*260ms/);
+  expect(css).toMatch(/--dur-base:\s*180ms/);
+  expect(leaving?.className).toContain("pane-slide-out_var(--dur-view)_var(--ease-out)_both");
+  expect(leaving?.className).toContain("pane-fade-out_var(--dur-base)_var(--ease-out)_both");
   expect(leaving?.className).not.toContain("reverse");
   expect(q('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
   // The slide's end removes it.
