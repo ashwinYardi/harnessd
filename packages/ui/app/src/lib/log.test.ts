@@ -147,5 +147,7 @@ test("lineTone: needs input, needs a human and blocked are cue; other warn lines
   assert.equal(at("MET-52: needs a human (touches protected paths): PR #52"), "cue");
   assert.equal(at("STA-1 is blocked on MET-9", "info"), "cue");
   assert.equal(at("MET-41: run failed (exit 1)"), "warn");
+  assert.equal(at("STA-1 is held: every harness is limited until 14:00", "info"), "limited");
+  assert.equal(at("Codex is held until 14:00"), "limited");
   assert.equal(at("MET-41: backend started", "info"), "info");
 });

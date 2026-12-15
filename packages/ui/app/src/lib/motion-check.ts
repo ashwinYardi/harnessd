@@ -35,5 +35,15 @@ export function expectReducedMotion(root: Element | null | undefined, minClasses
     // No ambient loop: only the working ring loops, and it lives in the avatar. The busy
     // spinner (motion.md) turns only while its job runs, so it is checked on its own below.
     expect(cls).not.toMatch(/(^|\s|:)animate-(pulse|ping|bounce)(\s|$)/);
+    // The press scale is not a transition, so the global rule does not stop it: each press
+    // scale needs motion-safe, or a motion-reduce reset to scale-100 (motion.md Press row).
+    for (const press of cls.split(/\s+/).filter((c) => /active.*:scale-/.test(c))) {
+      if (press.startsWith("motion-reduce:")) continue;
+      const reset = /(^|\s)motion-reduce:[^\s]*active[^\s]*:scale-100(\s|$)/.test(cls);
+      expect(
+        press.startsWith("motion-safe:") || reset,
+        `${press} scales under reduced motion`,
+      ).toBe(true);
+    }
   }
 }

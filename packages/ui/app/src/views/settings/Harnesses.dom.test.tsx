@@ -799,6 +799,15 @@ test("no harness CLIs is a designed state: the ring, the state word, one line an
   expect(empty?.querySelector("button")?.textContent).toContain("Recheck");
 });
 
+test("under reduced motion a pressed Recheck all keeps its size: the press scale is motion-safe only", async () => {
+  await render();
+  const press = recheckAllButton()
+    .className.split(/\s+/)
+    .filter((c) => /active.*:scale-/.test(c));
+  expect(press.length).toBeGreaterThan(0);
+  for (const c of press) expect(c.startsWith("motion-safe:")).toBe(true);
+});
+
 test("reduced motion shows each end state at once: every Harnesses motion is a token the rule stops", async () => {
   await render();
   expectReducedMotion(container, 20);

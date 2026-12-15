@@ -445,7 +445,8 @@ export function AgentAvatar({
 }
 
 /** The lamp shapes (personas.md): solid go, cue with its soft ring, hollow hold and grey. */
-const LAMP_SHAPE: Record<AgentCardState, string> = {
+/** The lamp shape of each state; Logs reuses it, so a state has one mark across the app. */
+export const LAMP_SHAPE: Record<AgentCardState, string> = {
   working: "border-2 border-transparent bg-success",
   needs_you:
     "border-2 border-transparent bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",

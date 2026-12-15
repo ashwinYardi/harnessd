@@ -168,10 +168,15 @@ export function writeLogFull(full: boolean): void {
 
 /**
  * A log line's tone (MET-1069), in the one status vocabulary: a line about work that needs
- * the owner or is blocked is cue, as Studio and the Board show it; another warn line, such
+ * the owner or is blocked is cue, as Studio and the Board show it; a line about a harness hold
+ * is limited, with the limited ring; another warn line, such
  * as a failed run or a timeout, keeps the hold tone; the rest are plain.
  */
-export function lineTone(line: Pick<LogLine, "level" | "text">): "cue" | "warn" | "info" {
+export function lineTone(
+  line: Pick<LogLine, "level" | "text">,
+): "cue" | "limited" | "warn" | "info" {
   if (/\b(needs input|needs a human|blocked)\b/i.test(line.text)) return "cue";
+  // A hold on the harnesses is limited, as the header, Studio and Team mark it.
+  if (/\b(limited|is held)\b/i.test(line.text)) return "limited";
   return line.level === "warn" ? "warn" : "info";
 }

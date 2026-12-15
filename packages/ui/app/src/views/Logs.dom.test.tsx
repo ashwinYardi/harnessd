@@ -5,6 +5,7 @@ import type { LogLine } from "@harnessd/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { LAMP_SHAPE } from "../components/agent-avatar.tsx";
 import { LOG_DENSITY_KEY } from "../lib/log.ts";
 import { expectReducedMotion } from "../lib/motion-check.ts";
 import type { ShellContext } from "../lib/route.ts";
@@ -99,6 +100,21 @@ test("a needs-you line is cue, as in Studio; another warn line keeps its glyph a
   expect(warn?.querySelector('[data-slot="log-warn"]')).not.toBeNull();
   expect(warn?.textContent).toContain("Warning:");
   expect(warn?.className).not.toContain("bg-error-surface");
+});
+
+test("a harness hold is limited: the shared amber ring and its word, never the cue lamp", async () => {
+  const el = await render({
+    status: "ready",
+    data: [line(1, "loop", "STA-1 is held: every harness is limited until 14:00")],
+  });
+  const held = el.querySelector<HTMLElement>('[role="log"] li[data-tone="limited"]');
+  expect(held).not.toBeNull();
+  const mark = held?.querySelector<HTMLElement>('[data-slot="log-limited"]');
+  // The same shape as the limited lamp in Studio, Team and Settings.
+  for (const c of LAMP_SHAPE.limited.split(" ")) expect(mark?.className).toContain(c);
+  expect(held?.textContent).toContain("Limited:");
+  expect(held?.querySelector('[data-slot="log-cue"]')).toBeNull();
+  expect(held?.className).not.toContain("bg-error-surface");
 });
 
 test("no lines is a designed state: the ring, the state word and one true line", async () => {

@@ -10,7 +10,7 @@
 import type { AgentView, LogLine } from "@harnessd/shared";
 import { ArrowDownIcon, TriangleAlertIcon } from "lucide-react";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AgentAvatar } from "../components/agent-avatar.tsx";
+import { AgentAvatar, LAMP_SHAPE } from "../components/agent-avatar.tsx";
 import { Panel, PanelHead } from "../components/studio/panel.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
@@ -299,7 +299,8 @@ export function Logs({ api, projects }: ShellContext) {
                   <li
                     className={cn(
                       "grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 px-4 md:gap-x-3 py-0.5 transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-accent md:grid-cols-[4.5rem_9rem_minmax(0,1fr)]",
-                      tone === "warn" && "bg-warning-surface text-warning-foreground",
+                      (tone === "warn" || tone === "limited") &&
+                        "bg-warning-surface text-warning-foreground",
                       tone === "cue" && "bg-error-surface text-error-foreground",
                     )}
                     data-count={line.count > 1 ? line.count : undefined}
@@ -330,6 +331,21 @@ export function Logs({ api, projects }: ShellContext) {
                             data-slot="log-cue"
                           />
                           <span className="sr-only">Needs you: </span>
+                        </>
+                      )}
+                      {tone === "limited" && (
+                        <>
+                          {/* The shared limited mark: the amber ring of Studio, Team and the
+                              header, never the cue lamp. */}
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "me-2 inline-block size-2.5 rounded-full align-[-0.0625rem]",
+                              LAMP_SHAPE.limited,
+                            )}
+                            data-slot="log-limited"
+                          />
+                          <span className="sr-only">Limited: </span>
                         </>
                       )}
                       {tone === "warn" && (
