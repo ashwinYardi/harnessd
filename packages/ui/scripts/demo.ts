@@ -538,7 +538,8 @@ const config = mergeLayers([
       },
       docs: {
         character: DEMO_CHARACTERS.docs,
-        role: "frontend",
+        // A custom Project role of kind builder (D-101), defined in [roles.docs] below.
+        role: "docs",
         harness: "claude-code",
         // A step that is not installed (see `chainContext`) and one that is.
         fallbacks: [
@@ -549,6 +550,8 @@ const config = mergeLayers([
         keyPrefix: "agents.docs",
       },
     },
+    // The Project's one custom role (D-101): the role pickers list it after the presets.
+    roles: { docs: { kind: "builder" } },
     rules: [],
     skills: [],
     mcp: {},
@@ -872,9 +875,12 @@ harness = "codex"
 model = "gpt-5"
 fallbacks = [{ harness = "opencode", model = "deepseek/deepseek-chat" }, { harness = "claude-code", model = "" }]
 
+[roles.docs]
+kind = "builder"
+
 [agents.docs]
 character = "${DEMO_CHARACTERS.docs}"
-role = "frontend"
+role = "docs"
 harness = "claude-code"
 fallbacks = [{ harness = "cursor", model = "" }, { harness = "opencode", model = "deepseek/deepseek-chat" }]
 `,
