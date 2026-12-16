@@ -34,6 +34,20 @@ export const CLAUDE_CODE_KNOWN_MODELS = [
 ] as const;
 
 /**
+ * The levels `grok --reasoning-effort <level>` takes, from the CLI help/docs of Grok Build
+ * 1.0.112 (MET-1089). The CLI accepts these canonical tiers; a model accepts the ones its
+ * menu advertises.
+ */
+export const GROK_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * The model ids `grok models` lists by default on Grok Build 1.0.112 (MET-1089), as the
+ * documented fallback in the shape of CLAUDE_CODE_KNOWN_MODELS. The live route uses the CLI
+ * listing when it is available, and a typed custom model id still works.
+ */
+export const GROK_KNOWN_MODELS = ["grok-4.6", "grok-4.5"] as const;
+
+/**
  * The levels `codex -c model_reasoning_effort=<level>` takes on Codex 0.171.0 (MET-343). A
  * model's own list from `model/list` wins over this one in a menu.
  */
@@ -56,6 +70,7 @@ export const HARNESS_EFFORTS: Readonly<Partial<Record<HarnessId, readonly string
   "claude-code": CLAUDE_CODE_EFFORTS,
   codex: CODEX_EFFORTS,
   antigravity: ["none", "low", "medium", "high", "xhigh", "max"],
+  grok: GROK_EFFORTS,
 };
 
 /** The effort levels a harness takes; empty when it has no separate effort. */

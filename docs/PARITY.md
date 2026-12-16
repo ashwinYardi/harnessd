@@ -4,7 +4,7 @@ This file records harness parity (MET-335). Each tool, command and mode of a har
 work through harnessd as it works when you use the harness directly. If it does not, this
 file records it as a gap or as n/a, with the reason.
 
-There is one table per harness: Claude Code, Codex, OpenCode and Antigravity.
+There is one table per harness: Claude Code, Codex, OpenCode, Antigravity and Grok.
 
 ## How to read the tables
 
@@ -63,7 +63,7 @@ The adapter reads the model list from `claude --help` (model kind `claude-help`)
 | Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/coordinator/worktree-sync.test.ts`: "an agent's skills key narrows the role skill set and never widens it (MET-343)" | |
 | MCP servers | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a worktree's run files go in with --settings and --mcp-config (MET-286)". The chat gets every server in the repo's `.mcp.json`. | |
 | Images: read an image file in the repo | yes | yes | works | The Read tool reads image files. Same toolset test as Shell. | |
-| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. | MET-351 |
+| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. Follow-up: MET-351 |
 | Permission mode | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
 | `/model` | | | n/a headless | harnessd equivalent: the model menu in the Team view and in the chat composer. | |
 | `/effort` | | | n/a headless | harnessd equivalent: the effort menu in the Team view and in the chat composer. | |
@@ -160,6 +160,46 @@ opencode serve`); a `serve` process is already the private server, so the live s
 | Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/opencode/models shares the setup models read and its cache (MET-305)". `ui/app/src/views/Team.dom.test.tsx`: "the model menu lists the harness's own models, with Harness default first" | |
 | Effort selection | yes | yes | works | The `#variant` suffix picks it (D-036). `daemon/src/adapters/opencode.test.ts`: "openCodeArgs keeps a #variant on the model, so the thinking level reaches OpenCode". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" (OpenCode shows no effort menu) | |
 | Session resume | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "a resumed run adds --session and keeps --standalone and --auto". The `--session` part of "a chat turn runs with the full toolset and a fresh config dir (D-077)". `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode server that exits between turns resumes with the stored session (MET-1054)". | |
+
+## Grok Build
+
+Install Grok Build from **Settings → Harnesses → Grok** (the official `@xai-official/grok`
+npm package) or with the official installer, then sign in with `grok login`. The device-code
+prompt gives a URL and code in Settings. To use API-key billing, set `XAI_API_KEY` in the
+daemon environment. Select Grok for a builder, QA teammate, or a coordinator chat, or put it
+in a teammate's explicit fallback chain. The version check warns below 1.0.112.
+
+Loop runs use `grok -p --output-format streaming-json` with `--permission-mode dontAsk` and
+explicit allow rules (or read-only allow and deny rules for coordinator and reviewer runs).
+Each run gets a private `GROK_HOME` with only the owner's auth files linked in, the
+autoupdater and Claude/Cursor compatibility scanners off, and a daemon-owned `sessions`
+link so `--resume` works across runs. Chat uses the per-turn transport, not an ACP session.
+
+| Capability | Loop runs | Chat | Status | Proof or gap |
+|---|---|---|---|---|
+| Headless transport and tools | One process per task | One process per turn, resumed with `--resume` | works | `daemon/src/adapters/grok.test.ts`: "a success run streams reasoning, text and usage, and keeps session id, turns and cost"; "tool calls map to tool events with classifyShell and classifyTool kinds and labels"; `daemon/src/coordinator/loop.test.ts`: "a grok part run ships its worktree changes and logs its usage line" |
+| Read-only enforcement | Coordinator runs get read-only allows and write/shell/web denies; reviewers may also start sub-agents (D-059) | Full toolset (D-077) | works | `daemon/src/adapters/grok.test.ts`: "a readOnly task gets dontAsk with read-only allows and write/shell denies, never full access"; "a read-only reviewer may start sub-agents, while a coordinator may not (D-059)"; "a chat task keeps the full toolset even when readOnly is set (D-077)" |
+| Explicit conversation resume | `--resume <id>` with the daemon sessions link | Same flag on later turns | works | `daemon/src/adapters/grok.test.ts`: "a resumed run adds --resume and keeps every isolation flag" |
+| Steering and interrupt | n/a | Queue messages during each turn, stop kills the child | gap | No live ACP session (`grok agent stdio`); the per-turn transport queues busy input and stops the process tree. |
+| Usage limits and holds | NDJSON `error` and stderr; holds and fallbacks | Same event mapping | works | `daemon/src/adapters/grok.test.ts`: "a quota error ends the run limited, with the reset time and raw limit text"; `daemon/src/coordinator/loop.test.ts`: "a grok usage limit holds the harness and dispatches the part on its fallback" |
+| Live limit read | n/a | n/a | gap | Grok Build 1.0.112 has no token-free quota command; `grok usage --json` needs the background service. There is no `harness.grok.limit` check. Follow-up: MET-1092. |
+| Turn cap | Daemon counts completed tool calls; `end.num_turns` is reported | Same | works | `daemon/src/adapters/grok.test.ts`: "a run over the turn cap is killed and reports turn cap" |
+| Tool-output cap | Harnessd clips result text | Same | gap | No documented CLI tool-output cap; results use `cutToolResult`. Follow-up: MET-1094. |
+| Sign-in and status | `grok login` device code; Doctor runs `grok models` without spending tokens | Same | works | `daemon/src/status/status.test.ts`: "Doctor checks grok installation, version and sign-in without spending tokens"; `daemon/src/setup/routes.test.ts`: "Grok Settings installs from the official npm package, updates with grok update and signs in headless" |
+| Model selection | `--model <id>`, live list from `grok models` | Same | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/grok/models lists the CLI's own models and its effort levels"; `daemon/src/adapters/grok.test.ts`: "grokArgs passes --model from the task, then the options, and omits it when unset" |
+| Effort selection | `--reasoning-effort <level>` | Same | works | `daemon/src/adapters/grok.test.ts`: "grokArgs passes --reasoning-effort for an effort level" |
+| Configuration isolation | Fresh temp `GROK_HOME` with owner auth linked; autoupdater off | Per-turn run gets the same | works | `daemon/src/adapters/grok.test.ts`: "a run gets a fresh temp GROK_HOME with auth linked in, and deletes it after"; "grokIsolationEnv sets a private GROK_HOME, autoupdater off and vendor compat off" |
+| Owner Claude permission rules | Owner `~/.claude/settings.json` rules still load | Same | gap | Grok 1.0.112 loads that file even with the compatibility scanners off and has no switch for it; system `/etc/grok` policy also loads. Follow-up: MET-1091. |
+| Project rules | `AGENTS.md` and native Grok project files under `--trust` | Same | works | `daemon/src/adapters/grok.test.ts`: "grokArgs runs -p with streaming JSON, dontAsk and explicit allow rules, ending with --" |
+| Project skills | `.agents/skills` survives with compat off | Same | works | Skill sync writes `.agents/skills` (`daemon/src/sync/generate.ts`); Claude-compat `.claude/skills` scanning is off by isolation (gap for skills that exist only there). |
+| Project MCP and hooks | n/a | n/a | gap | Claude-compat scanning is off and sync has no `.grok/config.toml` writer, so synced `.mcp.json` servers and Claude hooks do not load. Follow-up: MET-1093. |
+| Live ACP chat | n/a | no | gap | The chat uses the per-turn CLI transport; no `grok agent stdio` session is started. Follow-up: MET-1090. |
+| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. | MET-351 |
+| `/model`, `/effort`, `/resume` | | | n/a headless | harnessd equivalent: the Team view and composer menus, and the thread session resume. | |
+| `/login`, `/doctor`, `/config` | | | n/a headless | harnessd equivalent: the Grok card in Settings, and `harnessd doctor`. | |
+
+See [D-108](decisions/D-108-grok-build-adapter.md) for the tested CLI behavior, isolation
+details and outstanding gaps.
 
 ## Gaps for every harness
 

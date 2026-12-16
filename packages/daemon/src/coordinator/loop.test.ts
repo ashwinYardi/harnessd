@@ -25,6 +25,7 @@ import {
 } from "@harnessd/shared";
 import { createAntigravityAdapter } from "../adapters/antigravity.ts";
 import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
+import { createGrokAdapter } from "../adapters/grok.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
 import { loadConfig } from "../config/load.ts";
 import { mergeLayers } from "../config/merge.ts";
@@ -12236,6 +12237,97 @@ test("an agy quota error holds the harness and dispatches the part on Codex", as
       .limits.some(
         (hold) => hold.harness === "antigravity" && hold.until === "2026-12-17T12:00:00.000Z",
       ),
+  );
+  assert.equal(issue.state, "Ready");
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  assert.equal(fallback.tasks.length, 1);
+  fallback.pending[0]?.finish("ok", undefined, "Built on fallback.");
+  await t.loop.idle();
+  assert.equal(issue.state, "In Review");
+});
+
+test("a grok part run ships its worktree changes and logs its usage line", async () => {
+  const r = await shipRepo();
+  const fake = join(import.meta.dirname, "../adapters/fixtures/fake-grok.mjs");
+  const fixture = join(import.meta.dirname, "../adapters/fixtures/grok/success.jsonl");
+  const config = codexConfig();
+  const backend = config.agents.backend;
+  assert.ok(backend);
+  backend.harness = "grok";
+  const t = setup({
+    config,
+    worktrees: r.worktrees,
+    extra: {
+      repoDir: r.repo,
+      globalDir: r.globalDir,
+      ship: shipPart,
+      adapters: {
+        grok: createGrokAdapter({
+          bin: fake,
+          home: join(r.globalDir, "grok-owner-home"),
+          sessionsDir: join(r.globalDir, "grok-sessions"),
+          env: { FAKE_GROK_FIXTURE: fixture, FAKE_GROK_BUILD: "built.txt" },
+        }),
+      },
+    },
+  });
+  const issue = onePart(t.linear);
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  await t.loop.idle();
+  assert.equal(issue.state, "In Review", t.logs.join("\n"));
+  const pr = t.gh.createdPrs[0];
+  assert.ok(pr);
+  assert.match(remoteGit(r.remote, "show", `${pr.head}:built.txt`), /built by the fake grok CLI/);
+  assert.ok(issue.parentId);
+  assert.deepEqual(t.memory.state.usage?.[issue.parentId], { input: 812, output: 45, cached: 16 });
+  assert.ok(
+    t.logs.some((line) =>
+      line.includes(`${issue.key}: backend used 812 input, 16 cached, 45 output tokens in 1 turns`),
+    ),
+    t.logs.join("\n"),
+  );
+});
+
+test("a grok usage limit holds the harness and dispatches the part on its fallback", async () => {
+  const r = await shipRepo();
+  const fake = join(import.meta.dirname, "../adapters/fixtures/fake-grok.mjs");
+  const config = codexConfig();
+  const backend = config.agents.backend;
+  assert.ok(backend);
+  backend.harness = "grok";
+  backend.fallbacks = [{ harness: "codex" }];
+  const fallback = fakeAdapter({ id: "codex" });
+  const t = setup({
+    config,
+    worktrees: r.worktrees,
+    extra: {
+      repoDir: r.repo,
+      globalDir: r.globalDir,
+      clock: manualClock().clock,
+      adapters: {
+        codex: fallback.adapter,
+        grok: createGrokAdapter({
+          bin: fake,
+          home: join(r.globalDir, "grok-owner-home"),
+          env: {
+            FAKE_GROK_FIXTURE: join(
+              import.meta.dirname,
+              "../adapters/fixtures/grok/usage-limit.jsonl",
+            ),
+            FAKE_GROK_EXIT: "1",
+          },
+        }),
+      },
+    },
+  });
+  const issue = onePart(t.linear);
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  await t.loop.idle();
+  assert.ok(
+    t.loop
+      .snapshot()
+      .limits.some((hold) => hold.harness === "grok" && hold.until === "2026-12-17T12:00:00.000Z"),
+    JSON.stringify(t.loop.snapshot().limits),
   );
   assert.equal(issue.state, "Ready");
   assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);

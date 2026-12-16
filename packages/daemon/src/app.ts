@@ -32,6 +32,7 @@ import {
 } from "./adapters/antigravity.ts";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
+import { createGrokAdapter } from "./adapters/grok.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
@@ -279,6 +280,7 @@ export function harnessAdapters(
   const codexBin = config.harnesses.codex?.bin;
   const openCodeBin = config.harnesses.opencode?.bin;
   const agyBin = config.harnesses.antigravity?.bin;
+  const grokBin = config.harnesses.grok?.bin;
   return {
     "claude-code": createClaudeCodeAdapter({
       permissionMode,
@@ -289,6 +291,10 @@ export function harnessAdapters(
     antigravity: createAntigravityAdapter({
       home: agyHome(globalDir),
       ...(agyBin ? { bin: agyBin } : {}),
+    }),
+    grok: createGrokAdapter({
+      ...(grokBin ? { bin: grokBin } : {}),
+      ...(globalDir === undefined ? {} : { sessionsDir: join(globalDir, "grok-sessions") }),
     }),
   };
 }
@@ -302,6 +308,7 @@ export const HOLD_HARNESSES: readonly HarnessId[] = [
   "codex",
   "opencode",
   "antigravity",
+  "grok",
 ];
 
 function holdHarness(raw: string | undefined): HarnessId {
@@ -1377,6 +1384,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const ownerCodexBin = runningConfig().harnesses.codex?.bin;
     const ownerAgyBin = runningConfig().harnesses.antigravity?.bin;
     const ownerOpenCodeBin = runningConfig().harnesses.opencode?.bin;
+    const ownerGrokBin = runningConfig().harnesses.grok?.bin;
     // All threads in this Project share the owner's checkout and turn admission queue.
     unit.chat = createCoordinatorChat({
       repoDir: spec.repoDir,
@@ -1402,6 +1410,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(ownerCodexBin === undefined ? {} : { codexBin: ownerCodexBin }),
       ...(ownerAgyBin === undefined ? {} : { antigravityBin: ownerAgyBin }),
       ...(ownerOpenCodeBin === undefined ? {} : { opencodeBin: ownerOpenCodeBin }),
+      ...(ownerGrokBin === undefined ? {} : { grokBin: ownerGrokBin }),
       // D-107: each harness gets its own live transport. A test that injects its own adapter
       // keeps the per-turn transport, so its fake run is the one that answers.
       session: (sessionOptions) => {
@@ -1412,6 +1421,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           if (adapter?.capabilities !== AGY_CAPABILITIES) return undefined;
           return createAntigravityChatSession(sessionOptions, agyHome(deps.globalDir));
         }
+        // Grok keeps the per-turn transport (D-108): no live ACP session in the chat.
+        if (harness === "grok") return undefined;
         if (harness === "codex") {
           if (adapter?.capabilities?.models.kind !== "codex-app-server") return undefined;
           return createCodexChatSession(sessionOptions);

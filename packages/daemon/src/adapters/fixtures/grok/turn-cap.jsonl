@@ -1,0 +1,5 @@
+{"type":"tool_call","toolCallId":"call_1","title":"Run one","kind":"execute","status":"in_progress","toolName":"run_terminal_cmd","rawInput":{"command":"echo 1"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_1","status":"completed","content":[],"rawOutput":{"stdout":"1","exitCode":0},"locations":[]}
+{"type":"tool_call","toolCallId":"call_2","title":"Run two","kind":"execute","status":"in_progress","toolName":"run_terminal_cmd","rawInput":{"command":"echo 2"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_2","status":"completed","content":[],"rawOutput":{"stdout":"2","exitCode":0},"locations":[]}
+{"type":"end","stopReason":"end_turn","sessionId":"sess-grok-cap","cwd":"/work","num_turns":2}

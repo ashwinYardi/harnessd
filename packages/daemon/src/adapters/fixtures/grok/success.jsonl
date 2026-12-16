@@ -1,0 +1,4 @@
+{"type":"thought","data":"Looking at the task."}
+{"type":"text","data":"All done."}
+{"type":"usage","messageId":"resp_1","stopReason":"end_turn","usage":{"input_tokens":812,"output_tokens":45,"cache_read_input_tokens":16,"cache_creation_input_tokens":0,"reasoning_tokens":0}}
+{"type":"end","stopReason":"end_turn","sessionId":"sess-grok-1","requestId":"req-grok-1","cwd":"/work","usage":{"input_tokens":812,"output_tokens":45,"cache_read_input_tokens":16,"cache_creation_input_tokens":0,"reasoning_tokens":0},"num_turns":1,"total_cost_usd":0.0127}

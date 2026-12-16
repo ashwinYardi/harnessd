@@ -10,6 +10,7 @@ import {
   CLAUDE_CODE_KNOWN_MODELS,
   CODEX_EFFORTS,
   DEFAULT_WORKFLOW,
+  GROK_EFFORTS,
   type JobView,
   type RunResult,
   type ServerEvent,
@@ -19,6 +20,7 @@ import {
 import { AGY_CAPABILITIES } from "../adapters/antigravity.ts";
 import { CLAUDE_CODE_CAPABILITIES, createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
+import { GROK_CAPABILITIES } from "../adapters/grok.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
 import { createOpenCodeAdapter, OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { loadConfig } from "../config/load.ts";
@@ -501,6 +503,7 @@ test("GET /api/harnesses has one card per harness, from the status checks", asyn
         ],
         ["opencode", "OpenCode", false, []],
         ["antigravity", "Antigravity", false, []],
+        ["grok", "Grok", false, []],
       ],
     );
     assert.deepEqual(body.harnesses[2]?.commands, {
@@ -531,6 +534,7 @@ test("a fallback harness is required in setup, because the status engine checks 
         ["codex", true],
         ["opencode", false],
         ["antigravity", false],
+        ["grok", false],
       ],
     );
   } finally {
@@ -1310,6 +1314,7 @@ test("GET /api/harnesses cards carry the adapter's capabilities (MET-305)", asyn
         ["codex", CODEX_CAPABILITIES],
         ["opencode", OPENCODE_CAPABILITIES],
         ["antigravity", AGY_CAPABILITIES],
+        ["grok", GROK_CAPABILITIES],
       ],
     );
   } finally {
@@ -1503,7 +1508,7 @@ test("a failed Claude Code or Codex list answers the reason, an empty list and t
 test("GET /api/harnesses/<unknown id>/models is a 404 that runs nothing (MET-305)", async () => {
   const s = await serveOpencode();
   try {
-    for (const id of ["cursor", "grok"]) {
+    for (const id of ["cursor"]) {
       const res = await fetch(`${s.url}/api/harnesses/${id}/models`);
       assert.equal(res.status, 404, id);
     }
@@ -3531,6 +3536,82 @@ kind = "builder"
       revision: initial.revision,
     });
     assert.equal(removed.status, 200, await removed.clone().text());
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/grok/models lists the CLI's own models and its effort levels", async () => {
+  const calls: string[][] = [];
+  const s = await serve({
+    env: { HARNESSD_GROK_BIN: "/opt/bin/grok" },
+    isExecutable: async (path) => path === "/opt/bin/grok",
+    exec: async (bin, args) => {
+      calls.push([bin, ...args]);
+      return {
+        code: 0,
+        stdout:
+          "You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n",
+        stderr: "",
+      };
+    },
+  });
+  try {
+    assert.deepEqual(await s.get("/api/harnesses/grok/models"), {
+      models: ["grok-4.6", "grok-4.5"],
+      effort: [...GROK_EFFORTS],
+    });
+    assert.deepEqual(calls, [["/opt/bin/grok", "models"]]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("Grok Settings installs from the official npm package, updates with grok update and signs in headless", async () => {
+  const calls: string[][] = [];
+  const s = await serve({
+    env: { HARNESSD_GROK_BIN: "/opt/bin/grok" },
+    isExecutable: async (path) => path === "/opt/bin/grok",
+    runner: async (cmd, args, onLine) => {
+      calls.push([cmd, ...args]);
+      if (args[0] === "login") {
+        onLine("To sign in, open this URL in your browser:");
+        onLine("  https://accounts.x.ai/oauth2/device?user_code=ABCD-1234");
+        onLine("Confirm this code in your browser:");
+        onLine("  ABCD-1234");
+      }
+      return 0;
+    },
+  });
+  try {
+    const install = (await (await s.post("/api/harnesses/grok/install", {})).json()) as JobView;
+    assert.equal(install.command, "npm install -g @xai-official/grok");
+    await settle();
+    const update = await s.post("/api/harnesses/grok/update", {});
+    assert.equal(update.status, 200);
+    assert.equal(((await update.json()) as JobView).command, "grok update");
+    await settle();
+    const signin = await s.post("/api/harnesses/grok/signin", {});
+    assert.equal(signin.status, 200);
+    assert.equal(((await signin.json()) as JobView).command, "grok login");
+    await settle();
+    const job = await jobOf(s, "grok");
+    assert.equal(job?.state, "ok");
+    assert.equal(job?.url, "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234");
+    assert.equal(job?.code, "ABCD-1234");
+    assert.deepEqual(calls, [
+      ["npm", "install", "-g", "@xai-official/grok"],
+      ["/opt/bin/grok", "update"],
+      ["/opt/bin/grok", "login"],
+    ]);
+    const { harnesses } = (await s.get("/api/harnesses")) as {
+      harnesses: Array<{ id: string; commands: Record<string, string> }>;
+    };
+    assert.deepEqual(harnesses.find((card) => card.id === "grok")?.commands, {
+      install: "npm install -g @xai-official/grok",
+      update: "grok update",
+      signin: "grok login",
+    });
   } finally {
     await s.close();
   }
