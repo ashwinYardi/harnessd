@@ -24,7 +24,7 @@ import {
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import { agentForKind, agentsForKind, agentsForRole, budgetMs, busyAgents } from "./dispatch.ts";
+import { agentForKind, agentsForKind, agentsForRole, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
@@ -33,6 +33,7 @@ import { runClause } from "./model-label.ts";
 import type { EscalationRecord } from "./needs-input.ts";
 import { autoResolvedTurnCap, clearAutoResolved } from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
+import type { InFlightParent, ParentWait } from "./parent-slots.ts";
 import type { AgentMemory } from "./prompt.ts";
 import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
 import { doubledReviewCap, runReview, settleReview } from "./review.ts";
@@ -48,21 +49,7 @@ import type {
 import type { ResolvedWorkflow } from "./workflow-run.ts";
 import { syncWorktree } from "./worktree-sync.ts";
 
-/** A parent in flight, with the split record time that orders the queue (D-050). */
-export interface InFlightParent {
-  id: string;
-  key: string;
-  at: string;
-  /** True while Linear shows it in Needs input: it holds its slot but nothing of it starts. */
-  needsInput: boolean;
-  /**
-   * The files this parent still holds: its live parts' planned files plus its shipped parts'
-   * changed files, or `all` when an old split record has no `files` (D-096, fail closed).
-   */
-  files: string[] | "all";
-  /** The build-time overlap that keeps it unadmitted, if any (D-096). */
-  hold?: { with: string; files: string[] };
-}
+export type { InFlightParent } from "./parent-slots.ts";
 
 /** A run this process started. */
 export interface LiveRun {
@@ -156,8 +143,14 @@ export interface ReviewRoundDeps {
   recordSwitch(s: LoopState, issueId: string, from: HarnessId, reason: string): void;
   clearSwitch(issueId: string): void;
   overTokenBudget(s: LoopState, parent: Issue): Promise<boolean>;
-  inFlightParents(s: LoopState | undefined, ready?: Set<string>): Promise<InFlightParent[]>;
-  admittedParents(inFlight: InFlightParent[]): { ids: Set<string>; parents: InFlightParent[] };
+  admitParents(
+    s: LoopState | undefined,
+    ready?: Set<string>,
+  ): Promise<{
+    ids: Set<string>;
+    parents: InFlightParent[];
+    waits: Map<string, ParentWait>;
+  }>;
   tracked(adapter: HarnessAdapter): HarnessAdapter;
   /**
    * True when the daemon-wide scheduler lets this Project start one more agent run now
@@ -280,8 +273,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     recordSwitch,
     clearSwitch,
     overTokenBudget,
-    inFlightParents,
-    admittedParents,
+    admitParents,
     tracked,
     follow,
     syncWatch,
@@ -765,8 +757,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       log("no agent has role reviewer");
       return;
     }
-    const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
-    const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
+    const { ids: admitted } = await admitParents(s);
     const parents = new Map<string, Issue>();
     for (const [id, record] of Object.entries(shipped)) {
       if (deps.isPaused() || s.inFlight.length >= max) break;
@@ -791,7 +782,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         }
       }
       if (parentId === undefined) continue;
-      if (!admitted.has(parentId) || needsInput.has(parentId)) continue;
+      if (!admitted.has(parentId)) continue;
       let pr: PullRequest | undefined;
       try {
         pr = await githubOf(part).findPrByHead(record.branch);
@@ -826,8 +817,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         log("no agent has role reviewer");
         return;
       }
-      const busy = busyAgents(s.inFlight);
-      const agentName = candidates.find((name) => !busy.has(name));
+      const agentName = candidates[0];
       if (agentName === undefined) return;
       await reviewPart(s, report, linked, parent, pr, resolveAgentConfig(config, agentName));
     }
@@ -909,8 +899,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         log("no agent has role reviewer");
         return;
       }
-      const busy = busyAgents(s.inFlight);
-      const agentName = candidates.find((name) => !busy.has(name));
+      const agentName = candidates[0];
       if (agentName === undefined) return;
       await reviewPart(s, report, part, parent, pr, resolveAgentConfig(config, agentName));
     }

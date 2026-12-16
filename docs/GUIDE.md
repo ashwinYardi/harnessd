@@ -30,7 +30,7 @@ flowchart TD
 | 7. QA | QA runs your test command and checks each Done when item. It can start the product. | Nothing. |
 | 8. Merge gate | A PR merges when QA approved its head, CI is green and no protected path changed. | Review PRs that touch protected paths. |
 
-Needs input is how the team asks you. Answer in the coordinator chat, or in a comment on the issue. The loop moves on to other work, and the answered issue resumes. A parent in Needs input keeps its slot (D-057).
+Needs input is how the team asks you. Answer in the coordinator chat, or in a comment on the issue. The loop moves on to other work, and the answered issue resumes. A parent in Needs input gives its slot back (D-108).
 
 Rules of thumb:
 - Small issues merge faster. A large issue must be split.
@@ -43,15 +43,15 @@ harnessd runs few things at once on purpose. Parts of one ticket often touch the
 
 | Limit | Default | What it caps | Where |
 |---|---|---|---|
-| `limits.max_parents` | 1 | Parents in flight, from grill to Done or Canceled | any layer |
-| `limits.max_concurrent` | 1 (up to 3) | Parts and QA runs of admitted parents at the same time | any layer |
+| `limits.max_parents` | 1 | Split parents holding a slot | any layer |
+| `limits.max_concurrent` | 1 (up to 3) | Agent runs of held parents at the same time | any layer |
 | `limits.max_projects` | 2 | Projects building at once | global file only |
 | `limits.max_runs` | 4 | Agent runs in the whole daemon | global file only |
 
 How it works with the defaults:
-- **One parent in flight** (D-050). The loop takes the top Ready issue in Linear's manual order. Other Ready issues wait. Each wait logs one line.
+- **One parent in flight** (D-050, D-108). The loop takes the top Ready issue in Linear's manual order. Other Ready issues wait. Each wait logs one line. One agent may run any number of runs at once (D-108).
 - **Parts run one after another.** With `max_concurrent = 1`, one part builds, gets a PR and passes QA before the next part starts. Parts can also block each other with `blocks` relations.
-- **Needs input holds the slot** (D-057). A parent that waits for you still counts as in flight. A parent with no split record holds no slot.
+- **Only a runnable parent holds a slot** (D-108). Grill and plan hold no slot. A parent in Needs input gives its slot back. A parent blocked by a file overlap holds no slot. A parent with no split record holds no slot.
 - **Projects run in parallel** (D-092). Each Project has its own queue, up to `max_projects`.
 
 How to change it:
@@ -63,7 +63,7 @@ max_concurrent = 3   # up to three parts at once
 ```
 
 - Raise `max_concurrent` to run parts of one parent at the same time. Expect more rebuilds when they touch the same files.
-- Raise `max_parents` to 2 or more for several issues in flight. A file overlap check then starts (D-096). A later issue waits when its planned files overlap an earlier one.
+- Raise `max_parents` for several issues in flight. The file overlap gate applies at every value (D-108). A later issue waits when its planned files overlap an earlier one.
 - Both limits hold together. Keys merge per layer, so a repo file overrides a Project or global file.
 - `max_projects` and `max_runs` in a Project or repo file are a config error.
 
@@ -115,7 +115,7 @@ Prefer small modules. Write the test first. Never touch the billing folder.
 budget_minutes = { S = 30, M = 120 }
 token_budget = { S = 3000000, M = 6000000 }
 max_turns = { S = 80, M = 160 }   # optional builder turn cap
-qa_max_failures = 2
+qa_max_failures = 2   # merge gate and failed review runs only; QA uses the stage maxRounds (default 4)
 ```
 
 ### Where to change it

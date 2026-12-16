@@ -160,12 +160,12 @@ line writes neither key, as before. These keys are valid in the Project layer to
 max_projects = 2   # global config.toml only: Projects building at once (D-092)
 max_runs = 4   # global config.toml only: agent runs at once in the daemon (D-092)
 max_concurrent = 1
-max_parents = 1   # parents in flight from grill to Done or Canceled (D-050, D-057); a second passes the file overlap gate at 2+ (D-096)
+max_parents = 1   # split parents in slots while runnable (D-108); the overlap gate applies at every value (D-096)
 budget_minutes = { S = 30, M = 120 }   # L has no budget: split it (D-014)
 token_budget = { S = 3000000, M = 6000000 }   # weighted; an unknown size counts as M (D-043)
 cached_token_weight = 0.1   # a cached token counts this much of a new input token (D-043)
 # max_turns = { S = 80, M = 160 }   # optional builder turn cap per size; no default, so builders have no cap (D-070). QA (S 40, M 80), reviewer (S 30, M 60) and coordinator 50 are in code (D-045, D-047, D-094)
-qa_max_failures = 2   # QA, the gate and a failed review run (D-014)
+qa_max_failures = 2   # merge gate and failed review runs only (D-014, D-108); the QA stage maxRounds defaults to 4
 # max_review_rounds = 6   # deprecated and ignored: review runs one pass (D-102)
 
 [linear]
@@ -298,8 +298,9 @@ as global agents do (D-091). The effective role set is the valid list for `[agen
 The loop, adapters and prompts ask the role's **kind**, not its name: turn caps,
 reviewer/QA behavior, the advisor read-only mode, the plan's accepted builder roles, QA's
 UI area, and skill withholding all follow the role record. Coordinator grill and plan use
-one coordinator agent, preferring the agent named `coordinator`. Review and QA each
-select a free agent of the matching kind, with role-named agents first and then by name.
+one coordinator agent, preferring the agent named `coordinator`. Review and QA each pick
+the first agent of the matching kind in name order, with the agent named after the role
+first. Busy state does not matter: one agent may run any number of runs at once (D-108).
 A Project can use any role name of the right kind. `harnessd ctl role` and
 `GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
 
@@ -327,11 +328,14 @@ the part body; a body with no Level line reads as senior. A junior part that lis
 matching its repo's `merge.protected_paths` becomes senior at split, with the log line
 `<key>: protected path <file>, level senior`. See docs/LOOP.md "Split".
 
-Dispatch assigns each part to a free agent on its role. Junior parts prefer free junior
-agents and can fall back to a free senior agent. Senior parts require a senior agent.
-When no free agent can take the part, it stays in Ready. A counted failure on a junior
-part makes its next run a senior retry (D-014). A send-back keeps the part's level and
-prefers its previous agent so it can resume the session (docs/LOOP.md "Dispatch").
+Dispatch assigns each part to the first agent on its role in name order. Junior parts take
+the first junior agent, or fall back to the first senior agent with one log line. Senior
+parts require a senior agent. An agent is a config, not a seat: one agent may run any
+number of runs at once, and busy state is not a criterion (D-108). When no agent matches,
+the part stays in Ready and logs `<part key> waits, no <level> <role> agent` once per
+change. A counted failure on a junior part makes its next run a senior retry (D-014). A
+send-back keeps the part's level and uses its previous agent so it can resume the session
+(docs/LOOP.md "Dispatch").
 
 ## Task source (D-087)
 `task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.
@@ -372,13 +376,13 @@ The owner's confirmation is written only by `POST /api/projects/<name>/linear/ad
 ## Limits and token spend
 `limits.max_concurrent` defaults to **1** (D-040). A user may set 1 to 3 (D-014 cap). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round. With 1, a ticket's parts run one after another: one part, one PR, one QA pass at a time.
 
-`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done or Canceled. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+`limits.max_parents` defaults to **1** and caps the parent slots (D-108). Grill and plan hold no slot. A split parent takes a slot only when it passes the overlap gate and is not in Needs input. It keeps the slot until it is Done, Canceled, in Needs input or blocked by an overlap, then gives the slot back and keeps its split record. `loop.json` keeps the holders in `parentSlots`. A free slot goes to the waiting parent with the oldest split record, and a holder is never preempted. A new grill starts only when a slot is free, fewer than `max_parents` split parents wait, and the run admission allows it. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
 
-The file overlap check applies only when `max_parents` is **2 or more** (D-096). A later parent is admitted only when its planned files do not overlap the files an earlier in-flight parent still holds. A folder or glob entry in a Files list counts as an area. A split record with no `files`, from before D-096, counts as overlapping everything and fails closed. A build-time overlap holds the later parent until the earlier one is Done or Canceled. With the default 1 the check does not run.
+The file overlap gate applies at every `max_parents` value (D-108). A split parent takes a slot only when its planned files do not overlap the files an earlier in-flight parent still holds or any current holder. A folder or glob entry in a Files list counts as an area. A split record with no `files`, from before D-096, counts as overlapping everything and fails closed. A build-time overlap gives the later parent its slot back until the earlier one is Done or Canceled. A parent that overlaps keeps no slot, and its parts log `<part key> waits, <parent> overlaps <with> on <file list>`.
 
-`limits.max_runs` defaults to **4** and caps every agent run in the daemon, in all Projects (D-092). Grill, plan, builder part, reviewer, QA agent, review decision and triage runs count. The coordinator chat, a tests-only QA round, the QA app and limit reads do not. `limits.max_projects` defaults to **2** and caps the Projects building at once. A Project is building while it has an admitted parent in flight (D-050, D-057). Both keys are valid **only in the global `config.toml`**: a Project or repo layer that sets either one is a config error, `limits.<key>: only valid in the global config.toml`. Both are positive integers; zero, a negative number or a non-integer is a config error with the text `expected an integer >= 1`. They sit next to `max_parents` and `max_concurrent`, which stay per layer, and all four limits hold together.
+`limits.max_runs` defaults to **4** and caps every agent run in the daemon, in all Projects (D-092). Grill, plan, builder part, reviewer, QA agent, review decision and triage runs count. The coordinator chat, a tests-only QA round, the QA app and limit reads do not. `limits.max_projects` defaults to **2** and caps the Projects building at once. A Project is building while it has a split parent that holds a slot (D-108). Both keys are valid **only in the global `config.toml`**: a Project or repo layer that sets either one is a config error, `limits.<key>: only valid in the global config.toml`. Both are positive integers; zero, a negative number or a non-integer is a config error with the text `expected an integer >= 1`. They sit next to `max_parents` and `max_concurrent`, which stay per layer, and all four limits hold together.
 
-`limits.max_review_rounds` is **deprecated and ignored** (D-102). Each part gets one review pass: the builder fixes the findings once, and the part goes to QA with no re-review. So no round cap applies. The key still parses, so an old config loads with no error. It must still be a positive integer when set, and it changes nothing. Remove it from your config when you next edit it. `qa_max_failures` still caps QA, the merge gate and a review run that gives no verdict.
+`limits.max_review_rounds` is **deprecated and ignored** (D-102). Each part gets one review pass: the builder fixes the findings once, and the part goes to QA with no re-review. So no round cap applies. The key still parses, so an old config loads with no error. It must still be a positive integer when set, and it changes nothing. Remove it from your config when you next edit it. `qa_max_failures` now caps only the merge gate and a review run that gives no verdict (D-108). QA uses the QA stage's `maxRounds`, default 4. A QA round escalates when the failing case count did not drop since the previous failed round, or on the fourth failed round (D-108).
 
 `limits.token_budget` is the **weighted** tokens one parent may spend across its grill, plan, part and QA runs, keyed by size like `budget_minutes`: `S = 3000000`, `M = 6000000`. An unknown size counts as M, and so does L, which never runs.
 

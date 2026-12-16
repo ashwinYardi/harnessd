@@ -26,6 +26,7 @@ import {
   STUDIO_STOPS,
   span,
   teammateOf,
+  waitWord,
 } from "../../lib/studio.ts";
 import { StateNote } from "../../views/common.tsx";
 import type { AgentAvatarState } from "../agent-avatar.tsx";
@@ -92,7 +93,11 @@ function laneWord(lane: StudioLane, status: LaneStatus, issues: readonly BoardIs
     case "waiting":
       return {
         tone: "muted",
-        text: lane.stop === "qa" ? "Waiting to merge" : "Waiting for a run",
+        text: lane.wait
+          ? waitWord(lane.wait)
+          : lane.stop === "qa"
+            ? "Waiting to merge"
+            : "Waiting for a run",
       };
     case "working":
       return { tone: "go", text: "Working" };

@@ -11,11 +11,9 @@ import {
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
-  busyAgents,
   DOCS_RULE,
   maxTurns,
-  pickFreeAgentForKind,
-  pickFreeAgentForPart,
+  pickAgentForPart,
 } from "./dispatch.ts";
 import type { QaFeedback } from "./state.ts";
 
@@ -126,7 +124,7 @@ test("agentForRole prefers the agent named after the role", () => {
   assert.equal(agentForRole(config, "backend"), undefined);
 });
 
-test("free agents are tried in name order, the role name first, and parts match level (MET-1075)", () => {
+test("agents are picked by role, level and name order, with no busy state (D-108)", () => {
   const config = mergeLayers([]);
   const row = (name: string, role: string, level: "junior" | "senior" = "senior"): Agent => ({
     name,
@@ -145,30 +143,28 @@ test("free agents are tried in name order, the role name first, and parts match 
   };
   assert.deepEqual(agentsForRole(config, "backend"), ["backend", "junior2", "senior2", "zed"]);
   assert.deepEqual(agentsForKind(config, "qa"), ["qa", "qa-2"]);
-  assert.equal(pickFreeAgentForKind(config, "qa", new Set(["qa"])), "qa-2");
-  assert.equal(pickFreeAgentForKind(config, "qa", new Set(["qa", "qa-2"])), undefined);
-  assert.deepEqual(pickFreeAgentForPart(config, "backend", "junior", new Set()), {
+  assert.deepEqual(pickAgentForPart(config, "backend", "junior"), {
     agent: "backend",
     juniorOnSenior: false,
   });
-  assert.deepEqual(pickFreeAgentForPart(config, "backend", "junior", new Set(["backend"])), {
-    agent: "junior2",
-    juniorOnSenior: false,
-  });
-  assert.deepEqual(
-    pickFreeAgentForPart(config, "backend", "junior", new Set(["backend", "junior2"])),
-    { agent: "senior2", juniorOnSenior: true },
-  );
-  assert.deepEqual(pickFreeAgentForPart(config, "backend", "senior", new Set()), {
+  assert.deepEqual(pickAgentForPart(config, "backend", "senior"), {
     agent: "senior2",
     juniorOnSenior: false,
   });
+  config.agents = {
+    senior2: row("senior2", "backend"),
+    zed: row("zed", "backend"),
+  };
+  assert.deepEqual(pickAgentForPart(config, "backend", "junior"), {
+    agent: "senior2",
+    juniorOnSenior: true,
+  });
+  config.agents = { junior2: row("junior2", "backend", "junior") };
   assert.equal(
-    pickFreeAgentForPart(config, "backend", "senior", new Set(["senior2", "zed"])),
+    pickAgentForPart(config, "backend", "senior"),
     undefined,
     "a senior part never takes a junior agent",
   );
-  assert.deepEqual(busyAgents([{ agent: "backend" }, { agent: "qa" }]), new Set(["backend", "qa"]));
 });
 
 test("agentForKind finds a coordinator-kind, reviewer-kind or qa-kind agent on a custom role (MET-1064)", () => {
@@ -210,8 +206,7 @@ test("agentForKind finds a coordinator-kind, reviewer-kind or qa-kind agent on a
   config.agents.qa = agentRow("qa", "tester");
   assert.equal(agentForKind(config, "qa"), "qa");
   config.agents.tester = agentRow("tester", "tester");
-  assert.equal(pickFreeAgentForKind(config, "qa", new Set()), "tester");
-  assert.equal(pickFreeAgentForKind(config, "qa", new Set(["tester"])), "qa");
+  assert.equal(agentForKind(config, "qa"), "qa");
   const empty = mergeLayers([]);
   empty.agents = {};
   assert.equal(agentForKind(empty, "coordinator"), undefined);

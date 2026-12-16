@@ -10,7 +10,7 @@ function withStage(id: string, patch: Partial<WorkflowStage>): WorkflowStage[] {
 }
 
 test("version 1 resolves to today's loop", () => {
-  const wf = resolveWorkflow(DEFAULT_WORKFLOW, { version: 1, qaMaxFailures: 2 });
+  const wf = resolveWorkflow(DEFAULT_WORKFLOW, { version: 1 });
   assert.equal(wf.hasReview, true);
   assert.equal(wf.hasQa, true);
   assert.equal(wf.reviewWhen, "scope");
@@ -19,7 +19,7 @@ test("version 1 resolves to today's loop", () => {
   assert.equal(wf.qaOnFail, "coordinator");
   assert.equal(wf.mergeGatePass, "auto");
   assert.equal(wf.buildMaxRounds, 2);
-  assert.equal(wf.qaMaxRounds, 2);
+  assert.equal(wf.qaMaxRounds, 4);
   assert.equal(wf.babysitMaxRounds, 3);
   assert.deepEqual(wf.roles, {});
 });
@@ -33,7 +33,7 @@ test("a missing review or qa stage resolves to no stage", () => {
   assert.equal(noQa.hasReview, true);
 });
 
-test("stage maxRounds wins over the config key and absent values keep today's default", () => {
+test("a stage maxRounds wins and absent values keep the default of 4", () => {
   const stages = withStage("build", { maxRounds: 4 });
   const patched = stages.map((stage) =>
     stage.id === "qa"
@@ -42,12 +42,12 @@ test("stage maxRounds wins over the config key and absent values keep today's de
         ? { ...stage, maxRounds: 5 }
         : stage,
   );
-  const wf = resolveWorkflow(patched, { qaMaxFailures: 2 });
+  const wf = resolveWorkflow(patched);
   assert.equal(wf.buildMaxRounds, 4);
-  assert.equal(wf.qaMaxRounds, 1, "the stage value wins over limits.qa_max_failures");
+  assert.equal(wf.qaMaxRounds, 1, "the stage value wins");
   assert.equal(wf.babysitMaxRounds, 5);
-  const fallback = resolveWorkflow(DEFAULT_WORKFLOW, { qaMaxFailures: 4 });
-  assert.equal(fallback.qaMaxRounds, 4, "an absent qa maxRounds keeps the config key");
+  const fallback = resolveWorkflow(DEFAULT_WORKFLOW);
+  assert.equal(fallback.qaMaxRounds, 4, "an absent qa maxRounds defaults to 4");
   assert.equal(fallback.buildMaxRounds, 2);
   assert.equal(fallback.babysitMaxRounds, 3);
 });

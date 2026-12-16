@@ -17,6 +17,7 @@ import {
   type StudioMerge,
   type StudioSnapshot,
   type StudioStop,
+  type StudioWait,
 } from "@harnessd/shared";
 import type { AgentCardState } from "./agentState.ts";
 import { compareBoardOrder } from "./board.ts";
@@ -290,6 +291,13 @@ export function localClock(iso: string): string {
 /** A held lane's resume: "Held until 09:50", or "Held, backoff" with no reset time. */
 export function holdText(hold: NonNullable<StudioLane["hold"]>): string {
   return hold.until === undefined ? "Held, backoff" : `Held until ${localClock(hold.until)}`;
+}
+
+/** The lane's wait word: the other parent and one overlapping file, or the slot holders (MET-1083). */
+export function waitWord(wait: StudioWait): string {
+  return wait.kind === "overlap"
+    ? `Waits on ${wait.with} · ${wait.file}`
+    : `Waits for a slot · ${wait.holders.join(", ")}`;
 }
 
 /** Today's merges in the browser's local calendar day, newest first. */

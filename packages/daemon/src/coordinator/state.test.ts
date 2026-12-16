@@ -1417,6 +1417,29 @@ test("workflowPins is optional, round-trips, and drops malformed entries (MET-10
   );
 });
 
+test("parentSlots and qaFailingCases load, drop malformed entries, and old files load without them", () => {
+  const old = parseLoopState('{"inFlight":[]}');
+  assert.equal(old.parentSlots, undefined);
+  assert.equal(old.qaFailingCases, undefined);
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      parentSlots: {
+        good: { key: "MET-1", at: "2026-12-16T10:00:00.000Z" },
+        noKey: { at: "2026-12-16T10:00:00.000Z" },
+        emptyKey: { key: "", at: "2026-12-16T10:00:00.000Z" },
+        noAt: { key: "MET-2" },
+        nothing: null,
+      },
+      qaFailingCases: { good: 3, zero: 0, bad: "2", fraction: 1.5 },
+    }),
+  );
+  assert.deepEqual(parsed.parentSlots, {
+    good: { key: "MET-1", at: "2026-12-16T10:00:00.000Z" },
+  });
+  assert.deepEqual(parsed.qaFailingCases, { good: 3 });
+});
+
 test("reviewPassed: an approval, or a send-back with a newer head, passes the one review (D-102)", () => {
   const at = "2026-12-14T10:00:00.000Z";
   assert.equal(reviewPassed(undefined, "sha7"), false, "no review yet");

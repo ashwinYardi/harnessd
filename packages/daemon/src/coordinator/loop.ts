@@ -76,10 +76,8 @@ import {
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
-  busyAgents,
   maxTurns as maxTurnsFor,
-  pickFreeAgentForKind,
-  pickFreeAgentForPart,
+  pickAgentForPart,
 } from "./dispatch.ts";
 import { grillIssue } from "./grill.ts";
 import type { HoldStore, Holds } from "./holds.ts";
@@ -124,8 +122,15 @@ import {
   qaNothingToCheckNotice,
 } from "./notice-resolvers.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
-import { overlapEntries } from "./overlap.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
+import {
+  type CountedFiles,
+  fileList,
+  type InFlightParent,
+  type ParentWait,
+  planParentSlots,
+  sharedFiles,
+} from "./parent-slots.ts";
 import {
   type PartQa,
   PLAN_RULE_DECISIONS,
@@ -150,7 +155,7 @@ import {
 import { buildProjectQaContext, type ProjectQaContext } from "./qa-app.ts";
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
 import { clearReviewNotJudged, reviewTurnCapRetryParts } from "./review.ts";
-import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
+import { createReviewRound, type LiveRun } from "./review-round.ts";
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
 import {
@@ -717,11 +722,9 @@ function resumeColdReason(
   worktree: { path: string; branch: string },
   adapter: HarnessAdapter,
   agent: string,
-  busy: ReadonlySet<string>,
 ): string | undefined {
   if (stored === undefined) return "no session";
   if (stored.agent !== undefined && stored.agent !== agent) {
-    if (busy.has(stored.agent)) return `agent ${stored.agent} busy`;
     return `session on agent ${stored.agent}`;
   }
   if (stored.harness !== harness) {
@@ -1140,7 +1143,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   async function reportBuilding(s: LoopState): Promise<void> {
     const slots = options.scheduler;
     if (slots === undefined) return;
-    const { parents } = admittedParents(await inFlightParents(s));
+    const { parents } = await admitParents(s);
     slots.setBuilding(parents[0]?.at);
   }
   const headsByKey = new Map<string, string>();
@@ -1505,9 +1508,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       parentId !== undefined
         ? (state?.workflowPins?.[parentId]?.version ?? DEFAULT_WORKFLOW_VERSION)
         : DEFAULT_WORKFLOW_VERSION;
-    const qaMaxFailures = config.limits.qa_max_failures;
     if (version === DEFAULT_WORKFLOW_VERSION) {
-      return resolveWorkflow(DEFAULT_WORKFLOW, { version, qaMaxFailures });
+      return resolveWorkflow(DEFAULT_WORKFLOW, { version });
     }
     let stages: readonly WorkflowStage[] | undefined;
     try {
@@ -1515,7 +1517,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     } catch (error) {
       log(`${parentId ?? "parent"}: could not read workflow version ${version}: ${message(error)}`);
     }
-    return resolveWorkflow(stages ?? DEFAULT_WORKFLOW, { version, qaMaxFailures });
+    return resolveWorkflow(stages ?? DEFAULT_WORKFLOW, { version });
   }
 
   /** The scope policy of a resolved workflow, for effectiveScope (MET-1078). */
@@ -2192,8 +2194,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     recordSwitch,
     clearSwitch,
     overTokenBudget,
-    inFlightParents,
-    admittedParents,
+    admitParents,
     tracked,
     runSlot: () => state === undefined || admitRun(state, "review"),
     follow,
@@ -2746,7 +2747,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /**
    * Moves a part or QA sub-issue left In Progress with no run back to Ready on each tick
    * (MET-214, MET-267). Only tickets listed in a split record count: a split parent is In
-   * Progress by design and holds its slot (D-057). A ticket with a run in flight, a `shipped`
+   * Progress by design and keeps its split record. A ticket with a run in flight, a `shipped`
    * record, a `pendingQa` verdict or a `pendingRequeue` entry is not orphaned, because that
    * work finishes on a later tick (D-039, D-058). A read or move a network error blocked waits
    * for the next tick; any other read error drops the ticket.
@@ -3591,21 +3592,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
   }
 
-  /** The D-050-style wait text when no free agent can take a part (MET-1075). */
-  function noFreePartAgentText(
-    role: SubIssueRole,
-    level: AgentLevel,
-    busy: ReadonlySet<string>,
-  ): string {
-    const candidates = agentsForRole(config, role);
-    const canTake = candidates.filter((name) => agentCanRunPart(config, name, role, level));
-    if (canTake.length === 0) return `no ${level} ${role} agent`;
-    const busyNames = canTake.filter((name) => busy.has(name));
-    const levels = new Set(canTake.map((name) => config.agents[name]?.level ?? "senior"));
-    const label = level === "junior" && levels.has("senior") ? "junior or senior" : level;
-    return `no free ${label} ${role} agent (${busyNames.join(", ")} busy)`;
-  }
-
   async function dispatch(
     s: LoopState,
     issue: LinkedIssue,
@@ -3615,7 +3601,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     waiting: Set<string>,
   ): Promise<void> {
     if (pausedNow) return;
-    const busy = busyAgents(s.inFlight);
     let agentName: string;
     let partLevel: AgentLevel | undefined;
     let juniorOnSenior = false;
@@ -3632,16 +3617,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${issue.key}: no agent has role ${qaRole ?? role}`);
         return;
       }
-      const picked =
-        qaRole !== undefined
-          ? names.find((name) => !busy.has(name))
-          : pickFreeAgentForKind(config, "qa", busy);
-      if (picked === undefined) {
-        const text = `no free qa agent (${names.join(", ")} busy)`;
-        noteAgentWait(issue.id, issue.key, text, waiting);
-        return;
-      }
-      agentName = picked;
+      agentName = names[0] as string;
     } else {
       partLevel = readPartLevel(issue.description);
       review = s.qaFeedback[issue.id];
@@ -3658,23 +3634,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (
         !retryAtSenior &&
         stored?.agent !== undefined &&
-        agentCanRunPart(config, stored.agent, role, desiredLevel) &&
-        !busy.has(stored.agent)
+        agentCanRunPart(config, stored.agent, role, desiredLevel)
       ) {
         picked = stored.agent;
       } else {
-        const free = pickFreeAgentForPart(config, role, desiredLevel, busy);
-        if (free === undefined) {
-          noteAgentWait(
-            issue.id,
-            issue.key,
-            noFreePartAgentText(role, desiredLevel, busy),
-            waiting,
-          );
+        const pick = pickAgentForPart(config, role, desiredLevel);
+        if (pick === undefined) {
+          noteAgentWait(issue.id, issue.key, `no ${desiredLevel} ${role} agent`, waiting);
           return;
         }
-        picked = free.agent;
-        juniorOnSenior = free.juniorOnSenior;
+        picked = pick.agent;
+        juniorOnSenior = pick.juniorOnSenior;
       }
       agentName = picked;
     }
@@ -3726,7 +3696,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (switched !== undefined) log(switched);
     if (juniorOnSenior) {
       log(
-        `${issue.key}: no free junior ${role} agent, running junior part on senior agent ${agentName}`,
+        `${issue.key}: no junior ${role} agent, running junior part on senior agent ${agentName}`,
       );
     }
     const switchReason =
@@ -3828,7 +3798,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           ? undefined
           : retryAtSenior
             ? "senior retry"
-            : resumeColdReason(stored, agent.harness, worktree, adapter, agent.name, busy);
+            : resumeColdReason(stored, agent.harness, worktree, adapter, agent.name);
       const resumeSessionId = coldReason === undefined ? stored?.sessionId : undefined;
       let prompt =
         resumeSessionId !== undefined && review !== undefined
@@ -4448,8 +4418,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       PART_MARKER_PREFIX,
       options.questions === undefined ? undefined : OWNER_GATE_HEADING,
     );
-    const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
-    const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
+    const { ids: admitted, parents: holders, waits } = await admitParents(s);
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
@@ -4498,16 +4467,25 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           continue;
         }
       }
-      // Only an admitted in-flight parent's parts and QA start (D-050). A parent without a
-      // split record was not split by the loop, so its parts keep running as before. A part
-      // or QA of an admitted parent in Needs input keeps its place with no move and no
-      // comment, and logs the wait line (D-057).
+      // Only an admitted in-flight parent's parts and QA start (D-050, D-108). A parent
+      // without a split record was not split by the loop, so its parts keep running as before.
+      // A part of a parent with no slot logs the wait line once per change.
       if (
         issue.parentId !== undefined &&
         s.splits?.[issue.parentId] !== undefined &&
-        (!admitted.has(issue.parentId) || needsInput.has(issue.parentId))
+        !admitted.has(issue.parentId)
       ) {
-        noteWait(issue.id, issue.key, holders, waiting);
+        const wait = waits.get(issue.parentId);
+        if (wait === undefined) {
+          noteWait(issue.id, issue.key, holders, waiting);
+        } else {
+          noteAgentWait(
+            issue.id,
+            issue.key,
+            parentWaitText(wait, parentRecord?.key ?? issue.parentKey ?? issue.parentId),
+            waiting,
+          );
+        }
         continue;
       }
       const ready = issue.state.toLowerCase() === "ready";
@@ -5090,9 +5068,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /**
    * Parents in flight: those with a split record whose Linear state is not Done or Canceled
    * (MET-174, MET-209, D-050, D-057). A Ready parent with a record counts, and so does one
-   * in Needs input: it keeps its slot until the owner moves it on. repairSplits drops a
+   * in Needs input: it keeps its split record but holds no slot (D-108). repairSplits drops a
    * record at Done or Canceled, and splitReady drops one whose recorded parts were all
-   * canceled. Oldest split record first, so the earliest parent holds the first slot.
+   * canceled. Oldest split record first, so the earliest parent takes the first slot.
    * Each parent carries the files it still holds, for the overlap gate (D-096).
    */
   async function inFlightParents(
@@ -5127,9 +5105,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     return out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.key.localeCompare(b.key));
   }
-
-  /** A counted file set, or `all` when an old split record has no `files` (D-096). */
-  type CountedFiles = string[] | "all";
 
   /**
    * The files a parent still holds: the planned files of its parts that are not Done or
@@ -5180,29 +5155,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     };
   }
 
-  /** The earlier parents a set of files overlaps, and the files they share (D-096). */
-  function sharedFiles(files: CountedFiles, other: CountedFiles): string[] | undefined {
-    if (files === "all" && other === "all") return ["*"];
-    if (files === "all") return other.length > 0 ? [...other] : ["*"];
-    if (other === "all") return files.length > 0 ? [...files] : ["*"];
-    const shared = overlapEntries(files, other);
-    return shared.length > 0 ? shared : undefined;
-  }
-
-  /** The earlier in-flight parent whose files overlap, if any (D-096). */
-  function firstOverlap(
-    parent: InFlightParent,
-    earlier: readonly InFlightParent[],
-  ): { with: string; files: string[] } | undefined {
-    for (const other of earlier) {
-      const files = sharedFiles(parent.files, other.files);
-      if (files !== undefined) return { with: other.key, files };
-    }
-    return undefined;
-  }
-
   /** The overlap wait lines seen last, so one logs once per change (D-096, D-050). */
   const overlapWaited = new Map<string, string>();
+
+  /** The parent waits for Studio, from the latest slot plan of the tick (MET-1083). */
+  let parentWaits: ReadonlyMap<string, ParentWait> = new Map();
 
   /**
    * Writes a build-time hold when a ship's changed files hit another in-flight parent's files
@@ -5242,48 +5199,76 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (Object.keys(s.overlapHolds ?? {}).length !== before) await save();
   }
 
+  /** The reason a parent gives back its slot, as the log says it (MET-1083). */
+  function slotReleaseReason(wait: ParentWait): string {
+    if (wait.kind === "needs_input") return "needs input";
+    if (wait.kind === "overlap") return `overlaps ${wait.with} on ${fileList(wait.files)}`;
+    return `${wait.holders.join(", ")} hold the slots`;
+  }
+
+  /** The part wait text for a parent that holds no slot now (MET-1083, D-108). */
+  function parentWaitText(wait: ParentWait, key: string): string {
+    if (wait.kind === "needs_input") return `${key} needs input`;
+    if (wait.kind === "overlap") return `${key} overlaps ${wait.with} on ${fileList(wait.files)}`;
+    const keys = wait.holders.join(", ");
+    return `${keys} ${wait.holders.length === 1 ? "is" : "are"} in flight`;
+  }
+
   /**
-   * The parents admitted now: within max_parents, no build-time hold and no file overlap
-   * against an earlier parent (D-050, D-096). The overlap gate applies only when
-   * `max_parents` is 2 or more; with the default 1 nothing changes. A later parent that
-   * overlaps is in flight and keeps its slot, but it is not admitted.
+   * Admits split parents into the parent slots of this tick (D-108): held parents keep a
+   * slot while they can run, and the oldest waiting parent takes a free one. Saves the
+   * holders in `loop.json` and logs each take, release and overlap wait once per change.
    */
-  function admittedParents(inFlight: InFlightParent[]): {
-    ids: Set<string>;
-    parents: InFlightParent[];
-  } {
-    const limit = config.limits.max_parents;
-    if (limit < 2) {
-      overlapWaited.clear();
-      const parents = inFlight.slice(0, limit);
-      return { ids: new Set(parents.map((p) => p.id)), parents };
+  async function admitParents(
+    s: LoopState | undefined,
+    ready?: Set<string>,
+  ): Promise<{ ids: Set<string>; parents: InFlightParent[]; waits: Map<string, ParentWait> }> {
+    const inFlight = await inFlightParents(s, ready);
+    const byId = new Map(inFlight.map((parent) => [parent.id, parent]));
+    const previous = s?.parentSlots ?? {};
+    const held = new Set(Object.keys(previous));
+    const plan = planParentSlots(inFlight, held, config.limits.max_parents);
+    const now = clock.now().toISOString();
+    const next: Record<string, { key: string; at: string }> = {};
+    for (const parent of plan.holders) {
+      next[parent.id] = { key: parent.key, at: previous[parent.id]?.at ?? now };
     }
-    const parents: InFlightParent[] = [];
-    const earlier: InFlightParent[] = [];
-    const waiting = new Set<string>();
-    for (const [index, parent] of inFlight.entries()) {
-      const within = index < limit;
-      let blocked: { with: string; files: string[] } | undefined;
-      if (within) {
-        const hold =
-          parent.hold !== undefined && earlier.some((other) => other.key === parent.hold?.with)
-            ? parent.hold
-            : undefined;
-        blocked = hold ?? firstOverlap(parent, earlier);
-        if (blocked === undefined) parents.push(parent);
-      }
-      if (within && blocked !== undefined) {
-        waiting.add(parent.id);
-        const next = `${blocked.with}|${[...blocked.files].sort().join("|")}`;
-        if (overlapWaited.get(parent.id) !== next) {
-          overlapWaited.set(parent.id, next);
-          log(`${parent.key} waits, overlaps ${blocked.with} on ${blocked.files.join(", ")}`);
-        }
-      }
-      earlier.push(parent);
+    const changed =
+      Object.keys(previous).length !== Object.keys(next).length ||
+      Object.entries(next).some(
+        ([id, entry]) => previous[id]?.key !== entry.key || previous[id]?.at !== entry.at,
+      );
+    if (s !== undefined) {
+      if (Object.keys(next).length === 0) delete s.parentSlots;
+      else s.parentSlots = next;
     }
-    for (const id of [...overlapWaited.keys()]) if (!waiting.has(id)) overlapWaited.delete(id);
-    return { ids: new Set(parents.map((p) => p.id)), parents };
+    for (const { parent, wait } of plan.released) {
+      log(`${parent.key} gives back its parent slot: ${slotReleaseReason(wait)}`);
+    }
+    for (const parent of plan.taken) {
+      log(`${parent.key} takes a parent slot`);
+    }
+    const overlapWaiting = new Set<string>();
+    for (const [id, wait] of plan.waits) {
+      if (wait.kind !== "overlap") continue;
+      overlapWaiting.add(id);
+      const parent = byId.get(id);
+      if (parent === undefined) continue;
+      const key = `${wait.with}|${[...wait.files].sort().join("|")}`;
+      if (overlapWaited.get(id) === key) continue;
+      overlapWaited.set(id, key);
+      log(`${parent.key} waits, overlaps ${wait.with} on ${fileList(wait.files)}`);
+    }
+    for (const id of [...overlapWaited.keys()]) {
+      if (!overlapWaiting.has(id)) overlapWaited.delete(id);
+    }
+    parentWaits = plan.waits;
+    if (changed && s !== undefined) await save();
+    return {
+      ids: new Set(plan.holders.map((parent) => parent.id)),
+      parents: plan.holders,
+      waits: plan.waits,
+    };
   }
 
   /**
@@ -5336,10 +5321,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     log(`${key} waits, ${waitText(holders)}`);
   }
 
-  /** Logs `<key> waits, no free agent ...` once per change, D-050 style (MET-1075). */
+  /** Logs `<key> waits, <text>` once per wait and once per change of the text (D-050). */
   function noteAgentWait(id: string, key: string, text: string, seen: Set<string>): void {
     seen.add(id);
-    const next = `agent:${text}`;
+    const next = `text:${text}`;
     if (waited.get(id) === next) return;
     waited.set(id, next);
     log(`${key} waits, ${text}`);
@@ -5453,18 +5438,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     if (pausedNow) return;
 
-    // Grill only the top Ready parents, one per free max_parents slot (MET-174). An escalated,
+    // Grill only the top Ready parents, one per free max_parents slot (MET-174). A grill takes
+    // no parent slot, and fewer than max_parents split parents may wait (D-108). An escalated,
     // failed or limited grill uses its slot for this tick and leaves the parent Ready for the
     // next one. Finishing an interrupted split starts no grill, so it is not limited.
     const ready = new Set(issues.map((issue) => issue.id));
     const limit = config.limits.max_parents;
-    const inFlight = await inFlightParents(state, ready);
+    let adm = await admitParents(state, ready);
+    const backlog = new Set(
+      [...adm.waits].filter(([, wait]) => wait.kind !== "needs_input").map(([id]) => id),
+    );
     let started = 0;
     const waitingParents: Array<{ id: string; key: string }> = [];
     for (const item of work) {
       if (pausedNow) break;
       if (item.grill) {
-        if (inFlight.length + started >= limit) {
+        if (adm.parents.length + started >= limit || backlog.size >= limit) {
           waitingParents.push({ id: item.issue.id, key: item.issue.key });
           continue;
         }
@@ -5480,10 +5469,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     if (waitingParents.length > 0) {
-      // The line names the parents that hold the slots, recomputed so a grill started in this
-      // tick is in the set. A parent left waiting logs again only when that set changes (D-050).
-      const now = await inFlightParents(state, ready);
-      for (const item of waitingParents) noteWait(item.id, item.key, now, waits);
+      // Recompute so a grill started in this tick is in the holder set. A parent left waiting
+      // logs again only when that set changes (D-050, D-108).
+      adm = await admitParents(state, ready);
+      const backlogKeys = [...backlog].map((id) => state?.splits?.[id]?.key ?? id);
+      for (const item of waitingParents) {
+        if (backlog.size >= limit) {
+          noteAgentWait(
+            item.id,
+            item.key,
+            `${backlogKeys.join(", ")} wait for a parent slot`,
+            waits,
+          );
+        } else {
+          noteWait(item.id, item.key, adm.parents, waits);
+        }
+      }
     }
     if (state !== undefined) await reportBuilding(state);
   }
@@ -6212,6 +6213,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runs: [...studioPlans.values(), ...[...live.values()].map(({ entry }) => entry)],
       ...(coordinator === undefined ? {} : { coordinator }),
       limits,
+      parentWaits,
       heldHarness(id, stop) {
         const part = partRole(id);
         const name =

@@ -35,6 +35,44 @@ function fixture(parentState = "In Progress", partState = "Ready"): StudioSignal
   };
 }
 
+test("a waiting lane names its overlap or the slot holders (D-108)", () => {
+  const input = fixture();
+  input.parentWaits = new Map([
+    ["parent", { kind: "overlap", with: "MET-2", files: ["src/b.ts", "src/a.ts"] }],
+  ]);
+  assert.deepEqual(deriveStudio(input).lanes[0]?.wait, {
+    kind: "overlap",
+    with: "MET-2",
+    file: "src/a.ts",
+  });
+  input.parentWaits = new Map([["parent", { kind: "slot", holders: ["MET-2", "MET-3"] }]]);
+  assert.deepEqual(deriveStudio(input).lanes[0]?.wait, {
+    kind: "slot",
+    holders: ["MET-2", "MET-3"],
+  });
+
+  // No wait word when the lane has an agent, a hold, Needs input or Blocked.
+  input.runs = [
+    { issueId: "part", issueKey: "part", agent: "builder", role: "backend", startedAt: at },
+  ];
+  assert.equal(deriveStudio(input).lanes[0]?.wait, undefined);
+  input.runs = [];
+  input.heldHarness = () => "codex";
+  input.limits = [{ harness: "codex", until: "2026-11-30T11:00:00.000Z", backoff: false }];
+  assert.equal(deriveStudio(input).lanes[0]?.wait, undefined);
+  delete input.heldHarness;
+  delete input.limits;
+  const needsInput = fixture("Needs input");
+  needsInput.parentWaits = input.parentWaits;
+  assert.equal(deriveStudio(needsInput).lanes[0]?.wait, undefined);
+  const blocked = fixture();
+  blocked.parentWaits = input.parentWaits;
+  const blockedIssue = blocked.issues[0];
+  assert.ok(blockedIssue);
+  blocked.issues[0] = { ...blockedIssue, blocked: "protected path" };
+  assert.equal(deriveStudio(blocked).lanes[0]?.wait, undefined);
+});
+
 test("Plan begins with the grill and Ready parents without admission stay out", () => {
   const input = fixture("Ready");
   delete input.state.splits;
