@@ -1806,7 +1806,7 @@ test("the card keeps no chain; the sheet shows the chain with models, reasons, t
     expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
     const qa = sheet();
     expect(stepEl("qa", "codex").textContent).toContain("gpt-5");
-    expect(stepEl("qa", "codex").textContent).toMatch(/Limit reached until 12:58/);
+    expect(stepEl("qa", "codex").textContent).toMatch(/Limited until 12:58/);
     expect(stepEl("qa", "claude-code").textContent).toContain("Not signed in");
     // The next mark has a word, and sits on the step at `next`.
     expect(qa.querySelectorAll('[data-slot="chain-next"]').length).toBe(1);
@@ -1814,7 +1814,7 @@ test("the card keeps no chain; the sheet shows the chain with models, reasons, t
       "Next run",
     );
     expect(qa.querySelector('[data-slot="chain-why"]')?.textContent).toBe(
-      "OpenCode: Codex limit reached until 12:58",
+      "OpenCode: Codex limited until 12:58",
     );
   });
 });
@@ -1840,7 +1840,7 @@ test("the why line says no harness can run, in the limited treatment, when nothi
       await renderSheet("qa");
       const why = sheet()?.querySelector('[data-slot="chain-why"]');
       expect(why?.textContent).toMatch(
-        /^No harness can run: Codex limit reached until 12:58; OpenCode not installed; Claude Code not signed in$/,
+        /^No harness can run: Codex limited until 12:58; OpenCode not installed; Claude Code not signed in$/,
       );
       expect(why?.className).toContain("text-warning-foreground");
       expect(why?.className).not.toContain("error");

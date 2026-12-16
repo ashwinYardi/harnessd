@@ -21,18 +21,11 @@ export function ErrorState({ text, onRetry }: { text: string; onRetry: () => voi
   return <ReadFault onRetry={onRetry} text={text} word="Not read" />;
 }
 
-export function EmptyState({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="m-4 rounded-xl border border-dashed p-6 text-center text-muted-foreground text-sm">
-      {children}
-    </p>
-  );
-}
-
 /**
- * The Studio error state (MET-332): a panel with the cloud-off shape, the failure in the
- * product's words, and Retry. A failed read is not needs you or blocked, so it is never
- * cue red (MET-1067, DESIGN.md).
+ * The Studio error state (MET-332): a panel with the cloud-off shape, the state word, the
+ * failure in the product's words, and Retry. A failed read is not needs you or blocked, so
+ * it is never cue red (MET-1067, DESIGN.md). MET-1069 adds the state word, so the shape
+ * and the word say the state together.
  */
 export function StudioErrorState({
   text,
@@ -58,34 +51,16 @@ export function StudioErrorState({
           className="mt-[calc((1lh-1rem)/2)] size-4 shrink-0 text-muted-foreground"
           data-slot="read-fault-icon"
         />
-        <span className="min-w-0 break-words">{text}</span>
+        <span className="grid min-w-0 gap-0.5">
+          <span className="font-semibold text-foreground">Not read</span>
+          <span className="break-words text-muted-foreground">{text}</span>
+        </span>
       </p>
       <Button onClick={onRetry} size="sm" variant="outline">
         <RotateCwIcon aria-hidden="true" />
         Retry
       </Button>
     </div>
-  );
-}
-
-/** The Studio empty state (MET-332): one plain sentence that says what fills the list. */
-export function StudioEmptyState({
-  children,
-  className,
-}: {
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <p
-      className={cn(
-        "rounded-xl border bg-card px-6 py-8 text-center text-muted-foreground text-sm shadow-[var(--shadow-1)]",
-        className,
-      )}
-      data-slot="studio-empty"
-    >
-      {children}
-    </p>
   );
 }
 

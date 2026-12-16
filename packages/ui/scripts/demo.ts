@@ -26,6 +26,11 @@
 // one URL, such as #/p/state-empty/board; the open pane of an issue is STA-1 on the Board.
 // state-pane-loading and state-pane-error read their board, but their issue read hangs or
 // fails, so the detail pane's own loading and error states can be opened.
+// With --states, every log line names its Project, so a state Project's Logs shows only its
+// own lines (MET-1069): none on state-empty, and the stop or hold line on the others.
+// --fault <loading|error> makes the global reads hang or fail (MET-1069): the log, the
+// checks and the harness cards. Logs and Settings read them, not a Project route, so their
+// loading and error shots open from one URL on a demo started with this flag.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -102,6 +107,13 @@ const slow = flag("slow");
 const setup = flag("setup");
 const limited = flag("limited");
 const staticMode = flag("static");
+/** --states (MET-1067); read here too, because the log lines below name their Project. */
+const statesMode = flag("states");
+const faultArg = args.includes("--fault") ? args[args.indexOf("--fault") + 1] : undefined;
+if (faultArg !== undefined && faultArg !== "loading" && faultArg !== "error") {
+  throw new Error(`--fault takes loading or error, not ${faultArg}`);
+}
+const fault: "loading" | "error" | undefined = faultArg;
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const ahead = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
@@ -460,6 +472,9 @@ const snapshot = (): LoopSnapshot =>
       };
 
 const logs = createLogBuffer();
+/** With --states, each demo line names harnessd, so no line is shared by every Project. */
+const owned = (text: string): string =>
+  statesMode && !/^[a-z][\w-]*: /.test(text) ? `harnessd: ${text}` : text;
 if (!empty) {
   for (const line of [
     "MET-40: split into MET-41, MET-42 and QA MET-43",
@@ -469,18 +484,24 @@ if (!empty) {
     "MET-48: qa started QA of MET-47",
     "MET-52: needs a human (touches protected paths): PR #52",
   ]) {
-    logs.push(line);
+    logs.push(owned(line));
   }
-  logs.push("Read packages/daemon/src/linear/client.ts", { source: "backend", issueKey: "MET-41" });
-  logs.push("Edit packages/ui/app/src/views/Team.tsx", { source: "frontend", issueKey: "MET-42" });
+  logs.push(owned("Read packages/daemon/src/linear/client.ts"), {
+    source: "backend",
+    issueKey: "MET-41",
+  });
+  logs.push(owned("Edit packages/ui/app/src/views/Team.tsx"), {
+    source: "frontend",
+    issueKey: "MET-42",
+  });
   // Lines from more of the team (MET-332), so the log shows each teammate's character.
-  logs.push("Grep removeWorktree packages/daemon/src", { source: "qa", issueKey: "MET-48" });
-  logs.push("Read packages/daemon/src/coordinator/merge-gate.ts", {
+  logs.push(owned("Grep removeWorktree packages/daemon/src"), { source: "qa", issueKey: "MET-48" });
+  logs.push(owned("Read packages/daemon/src/coordinator/merge-gate.ts"), {
     source: "reviewer",
     issueKey: "MET-52",
   });
-  logs.push("Edit docs/install.md", { source: "docs", issueKey: "MET-33" });
-  logs.push("MET-36: merged PR #36 (Team cards show who is working and on what)");
+  logs.push(owned("Edit docs/install.md"), { source: "docs", issueKey: "MET-33" });
+  logs.push(owned("MET-36: merged PR #36 (Team cards show who is working and on what)"));
 }
 const ACTIONS: Array<[string, string, string]> = [
   ["backend", "MET-41", "Bash pnpm --filter @harnessd/daemon test"],
@@ -488,11 +509,18 @@ const ACTIONS: Array<[string, string, string]> = [
   ["qa", "MET-48", "Grep removeWorktree"],
   ["backend", "MET-41", "Edit packages/daemon/src/linear/client.ts"],
 ];
+// MET-1069: two rounds of the team's steady actions at the start, so the Summary log
+// folds each repeated line into one row with its count from the first paint.
+if (!empty) {
+  for (let round = 0; round < 2; round++) {
+    for (const [source, issueKey, text] of ACTIONS) logs.push(owned(text), { source, issueKey });
+  }
+}
 let next = 0;
 if (!empty && !staticMode) {
   setInterval(() => {
     const action = ACTIONS[next++ % ACTIONS.length];
-    if (action) logs.push(action[2], { source: action[0], issueKey: action[1] });
+    if (action) logs.push(owned(action[2]), { source: action[0], issueKey: action[1] });
   }, 4000).unref();
 }
 
@@ -750,7 +778,16 @@ const secrets = createSecretStore({ globalDir, env: {} });
 // so the path checks are the real ones. git is faked: one doc reads as local.
 const docsBase = join(scratch, "docs");
 const DOCS_FIXTURE: Record<string, string> = {
+  // MET-1069: a centred HTML header, as a real README has. The reader shows its text and
+  // names its image; the tags never show as text.
   "harnessd/README.md": [
+    '<p align="center">',
+    "  <picture>",
+    '    <source media="(prefers-color-scheme: dark)" srcset="assets/lockup-dark.svg">',
+    '    <img src="assets/lockup.svg" alt="harnessd lockup" height="64">',
+    "  </picture>",
+    "</p>",
+    "",
     "# harnessd",
     "",
     "A local daemon that runs a team of coding agents on autopilot.",
@@ -761,6 +798,20 @@ const DOCS_FIXTURE: Record<string, string> = {
     "- An [old link](docs/removed.md) points at a doc that is gone.",
     "",
     "See the [project site](https://example.com) for more.",
+    "",
+  ].join("\n"),
+  // MET-1069: CLAUDE.md is a link to AGENTS.md in a real repo, so both share one title.
+  // The tree lists the title once; hover or focus shows the full title.
+  "harnessd/AGENTS.md": [
+    "# Agent instructions for this repo and every harness that reads it",
+    "",
+    "Work only on issues in Ready. One issue is one branch and one small PR.",
+    "",
+  ].join("\n"),
+  "harnessd/CLAUDE.md": [
+    "# Agent instructions for this repo and every harness that reads it",
+    "",
+    "Work only on issues in Ready. One issue is one branch and one small PR.",
     "",
   ].join("\n"),
   "harnessd/GLOSSARY.md": [
@@ -3341,6 +3392,27 @@ function stateProject(state: ViewState, pane = false): DemoProject {
   const loopState: LoopView = { state: "running", blocking: [], repo: name, limits: stateLimits };
   projectBus.publish({ type: "pause", data: paused });
   projectBus.publish({ type: "loop", data: loopState });
+  // MET-1069: the line the loop writes for each state, so the state Project's Logs shows it.
+  // The log is global, so loading and error come from --fault, and empty writes nothing.
+  if (!pane) {
+    const clock = new Date(inMinutes(40)).toTimeString().slice(0, 5);
+    if (state === "needs-you") {
+      logs.push(`${name}: STA-1: backend stopped, Needs input: the brief names two formats`, {
+        source: "loop",
+        issueKey: "STA-1",
+      });
+    } else if (state === "blocked") {
+      logs.push(`${name}: STA-1: needs a human (touches a protected path): PR #7`, {
+        source: "loop",
+        issueKey: "STA-1",
+      });
+    } else if (state === "limited") {
+      logs.push(`${name}: STA-1 is held: every harness is limited until ${clock}`, {
+        source: "loop",
+        issueKey: "STA-1",
+      });
+    }
+  }
   // A loading or failed Team gets no snapshot from the stream either.
   if (pane || (state !== "loading" && state !== "error")) {
     projectBus.publish({ type: "agents", data: stateAgents });
@@ -3359,7 +3431,19 @@ function stateProject(state: ViewState, pane = false): DemoProject {
         path: "/api/issues/:key",
         handler: ({ params }) => detail(decodeURIComponent(params?.key ?? "")),
       },
-      ...emptyDocsRoutes(name),
+      // MET-1069: the Docs reads follow the state too: they hang or fail, or list nothing.
+      ...emptyDocsRoutes(name).map(
+        (route): Route =>
+          pane || (state !== "loading" && state !== "error")
+            ? route
+            : {
+                ...route,
+                handler: () => {
+                  if (state === "loading") return never();
+                  throw new HttpError(503, "docs_down", "the repo could not be read");
+                },
+              },
+      ),
     ],
   };
 }
@@ -3791,9 +3875,32 @@ if (flag("long-stream") && playLongStream !== undefined) {
   }, 3_000);
 }
 
+/**
+ * --fault (MET-1069): the global reads Logs and Settings make, before every other route, so
+ * the first match answers. Loading never answers; error fails as a daemon read would.
+ */
+const faultRoutes: Route[] =
+  fault === undefined
+    ? []
+    : ["/api/logs", "/api/status", "/api/harnesses"].map(
+        (path): Route => ({
+          method: "GET",
+          path,
+          handler: () => {
+            if (fault === "loading") return new Promise<never>(() => undefined);
+            throw new HttpError(503, "demo_fault", "the daemon could not read it");
+          },
+        }),
+      );
+
 const daemon = await startDaemon({
   port,
   pause,
-  routes: [...demoRoutes, ...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
+  routes: [
+    ...faultRoutes,
+    ...demoRoutes,
+    ...projectApi(demoProjects),
+    ...(await staticRoutes(UI_DIR)),
+  ],
 });
 console.log(`harnessd demo: ${daemon.url} (synthetic data${staticMode ? ", static" : ""})`);

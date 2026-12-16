@@ -45,7 +45,7 @@ function ScrollBar({
   return (
     <ScrollAreaPrimitive.Scrollbar
       className={cn(
-        "flex touch-none select-none p-px opacity-0 transition-opacity delay-300 data-hovering:opacity-100 data-scrolling:opacity-100 data-hovering:delay-0 data-scrolling:delay-0 data-hovering:duration-(--dur-press) data-scrolling:duration-(--dur-press) data-[orientation=horizontal]:h-2 data-[orientation=horizontal]:flex-col data-[orientation=vertical]:w-2",
+        "flex touch-none select-none p-px opacity-0 transition-opacity duration-(--dur-hover) ease-(--ease-out) delay-300 data-hovering:opacity-100 data-scrolling:opacity-100 data-hovering:delay-0 data-scrolling:delay-0 data-hovering:duration-(--dur-press) data-scrolling:duration-(--dur-press) data-[orientation=horizontal]:h-2 data-[orientation=horizontal]:flex-col data-[orientation=vertical]:w-2",
         className,
       )}
       data-slot="scroll-area-scrollbar"
@@ -53,7 +53,7 @@ function ScrollBar({
       {...props}
     >
       <ScrollAreaPrimitive.Thumb
-        className="relative flex-1 rounded-full bg-[var(--app-scrollbar-thumb)] transition-colors hover:bg-[var(--app-scrollbar-thumb-hover)]"
+        className="relative flex-1 rounded-full bg-[var(--app-scrollbar-thumb)] transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-[var(--app-scrollbar-thumb-hover)]"
         data-slot="scroll-area-thumb"
       />
     </ScrollAreaPrimitive.Scrollbar>

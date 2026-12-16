@@ -556,6 +556,19 @@
     top: var(--space-0h);
     display: inline-flex;
   }
+  /* An image a doc names but the page cannot load (MET-1069, D-025): its name in a chip. */
+  .md .md-image {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    max-width: 100%;
+    padding: 0 var(--space-1h);
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--fg-2);
+    font-size: 0.875em;
+    vertical-align: baseline;
+  }
   .md :where(blockquote) {
     display: grid;
     gap: var(--space-2);

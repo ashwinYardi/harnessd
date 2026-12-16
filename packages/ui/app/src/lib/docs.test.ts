@@ -7,6 +7,7 @@ import {
   ancestorKeys,
   docsHashPath,
   type LinkContext,
+  listedOnce,
   parseDocsHash,
   resolveDocLink,
   slugify,
@@ -249,4 +250,64 @@ test("ancestorKeys opens the root and every folder above a file", () => {
     "folder:app:docs/research",
   ]);
   assert.deepEqual(ancestorKeys("vault", "n.md"), ["root:vault"]);
+});
+
+test("a linked file is listed once: CLAUDE.md beside AGENTS.md shows one row (MET-1069)", () => {
+  const linked: DocsTree = {
+    roots: [
+      root({
+        id: "app",
+        name: "app",
+        kind: "repo",
+        files: [
+          { path: "AGENTS.md", title: "Agent instructions for this repo", local: false },
+          { path: "CLAUDE.md", title: "Agent instructions for this repo", local: false },
+          { path: "README.md", title: "app", local: false },
+        ],
+      }),
+    ],
+  };
+  const rows = treeRows(linked, new Set(["root:app"]));
+  assert.deepEqual(
+    rows.filter((r) => r.kind === "file").map((r) => r.path),
+    ["AGENTS.md", "README.md"],
+  );
+});
+
+test("distinct files with the same title both stay listed: a title is not an identity", () => {
+  const notes: DocsTree = {
+    roots: [
+      root({
+        id: "vault",
+        name: "vault",
+        kind: "vault",
+        files: [
+          { path: "notes-a.md", title: "Meeting notes", local: false },
+          { path: "notes-b.md", title: "Meeting notes", local: false },
+        ],
+      }),
+    ],
+  };
+  const rows = treeRows(notes, new Set(["root:vault"]));
+  assert.deepEqual(
+    rows.filter((r) => r.kind === "file").map((r) => r.path),
+    ["notes-a.md", "notes-b.md"],
+  );
+});
+
+test("the linked pair collapses to AGENTS.md in a subfolder too; a CLAUDE.md with its own title stays", () => {
+  assert.deepEqual(
+    listedOnce([
+      { path: "pkg/AGENTS.md", title: "Rules" },
+      { path: "pkg/CLAUDE.md", title: "Rules" },
+    ]).map((f) => f.path),
+    ["pkg/AGENTS.md"],
+  );
+  assert.deepEqual(
+    listedOnce([
+      { path: "AGENTS.md", title: "Rules" },
+      { path: "CLAUDE.md", title: "Claude notes" },
+    ]).map((f) => f.path),
+    ["AGENTS.md", "CLAUDE.md"],
+  );
 });

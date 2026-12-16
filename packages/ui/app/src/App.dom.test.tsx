@@ -1629,7 +1629,10 @@ test("three holds: a phone shows the first and a count, and the live region keep
     expect(holds[2]?.className).toContain("max-md:sr-only");
     const more = strip?.querySelector<HTMLElement>('[data-slot="hold-more"]');
     expect(more?.textContent).toBe("+2");
-    expect(more?.className).toContain("md:hidden");
+    // MET-1069: with three holds the count stays up to 2xl, so each shown chip keeps its
+    // name beside its logo, and the other holds fold into the count.
+    expect(more?.className).toContain("2xl:hidden");
+    expect(holds[1]?.className).toContain("max-2xl:sr-only");
     expect(more?.getAttribute("aria-hidden")).toBe("true");
     // A screen reader still hears every hold.
     expect(strip?.textContent).toContain("Claude Code");

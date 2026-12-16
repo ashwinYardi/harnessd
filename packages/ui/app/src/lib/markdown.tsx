@@ -26,7 +26,7 @@ import sql from "highlight.js/lib/languages/sql";
 import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon, ImageIcon } from "lucide-react";
 import { memo, type ReactNode, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -66,6 +66,12 @@ export type MarkdownOptions = {
   link?: MarkdownLink | undefined;
   /** Stamps each heading with `data-heading="<slug>"`, so a `#heading` link can find it. */
   headingSlug?: ((text: string) => string) | undefined;
+  /**
+   * The Docs reader (MET-1069): raw HTML in a doc, such as a README's centred header, is
+   * not shown as its tags. Its text stays, each `<img>` becomes a markdown image, and every
+   * other tag drops. Nothing renders as HTML, so the safety rules above still hold.
+   */
+  htmlText?: boolean;
 };
 
 /** Only http and https open. Anything else (javascript:, data:, mailto:, relative) gives no
@@ -166,6 +172,79 @@ function rehypeSourceFacts(options: { source: string; streaming: boolean }) {
   };
 }
 
+/** One attribute of an HTML tag's source, such as `src` or `alt`; undefined when absent. */
+function attrOf(tag: string, name: string): string | undefined {
+  const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
+  return match === null ? undefined : (match[1] ?? match[2] ?? match[3]);
+}
+
+/** The few entities a README's HTML text uses, read as their characters. */
+const decodeEntities = (text: string): string =>
+  text
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+
+/**
+ * The content one raw HTML chunk stands for (MET-1069): its text, and an `img` element for
+ * each `<img>` tag, in source order. Every other tag drops; `<br>` keeps a line break.
+ */
+export function htmlContent(value: string): ElementContent[] {
+  const out: ElementContent[] = [];
+  for (const part of value.split(/(<[^>]*>)/)) {
+    if (part.startsWith("<")) {
+      if (/^<img\b/i.test(part)) {
+        const src = attrOf(part, "src") ?? "";
+        out.push({
+          type: "element",
+          tagName: "img",
+          properties: { src, alt: attrOf(part, "alt") ?? "" },
+          children: [],
+        });
+      } else if (/^<br\b/i.test(part)) {
+        out.push({ type: "element", tagName: "br", properties: {}, children: [] });
+      }
+      continue;
+    }
+    const text = decodeEntities(part.replace(/\s+/g, " "));
+    if (text.trim() !== "") out.push({ type: "text", value: text });
+  }
+  // Leading and trailing breaks carry no text.
+  while (out[0]?.type === "element" && out[0].tagName === "br") out.shift();
+  while (out.at(-1)?.type === "element" && (out.at(-1) as Element).tagName === "br") out.pop();
+  return out;
+}
+
+/**
+ * A rehype step for the Docs reader (MET-1069): each raw HTML node becomes its text and its
+ * images. A block of HTML at the top level becomes one paragraph, so its text keeps the
+ * reader's rhythm; inline HTML stays inline.
+ */
+function rehypeHtmlText() {
+  return (tree: Root) => {
+    const visit = (node: Root | Element) => {
+      const next: Array<Root["children"][number]> = [];
+      for (const child of node.children) {
+        if ((child as { type: string }).type === "raw") {
+          const content = htmlContent((child as unknown as { value: string }).value);
+          if (content.length === 0) continue;
+          if (node.type === "root") {
+            next.push({ type: "element", tagName: "p", properties: {}, children: content });
+          } else next.push(...content);
+          continue;
+        }
+        if (child.type === "element") visit(child);
+        next.push(child);
+      }
+      node.children = next as typeof node.children;
+    };
+    visit(tree);
+  };
+}
+
 /** The markdown text a refused link or image shows instead. */
 const rawText = (node: Element | undefined): string | undefined => {
   const raw = node?.properties.dataRaw;
@@ -223,7 +302,18 @@ const COMPONENTS: Components = {
   // An image never loads (img-src is the page's own files): it is a link to its source.
   img({ node, src, alt }) {
     const url = typeof src === "string" ? safeUrl(src) : undefined;
-    if (url === undefined) return <span>{rawText(node) ?? alt}</span>;
+    const raw = rawText(node);
+    if (url === undefined && raw !== undefined) return <span>{raw}</span>;
+    if (url === undefined) {
+      // An image from HTML whose source is a repo path (MET-1069): its name in an image
+      // chip, so the reader sees that a picture stands here.
+      return (
+        <span className="md-image" data-slot="markdown-image" title={src || undefined}>
+          <ImageIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          {alt || src || "image"}
+        </span>
+      );
+    }
     return (
       <a className={LINK} href={url} rel="noreferrer" target="_blank">
         {alt || url}
@@ -308,6 +398,7 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): R
       <ReactMarkdown
         components={componentsFor(options)}
         rehypePlugins={[
+          ...(options.htmlText === true ? [rehypeHtmlText] : []),
           [rehypeSourceFacts, { source, streaming }],
           [rehypeHighlight, { languages: LANGUAGES, detect: false }],
         ]}
@@ -333,20 +424,23 @@ export const Markdown = memo(function Markdown({
   streaming = false,
   link,
   headingSlug,
+  htmlText = false,
 }: {
   text: string;
   streaming?: boolean;
   link?: MarkdownLink | undefined;
   headingSlug?: ((text: string) => string) | undefined;
+  /** See {@link MarkdownOptions.htmlText}. */
+  htmlText?: boolean;
 }) {
   return useMemo(
     () =>
       renderMarkdown(
         text,
-        streaming || link !== undefined || headingSlug !== undefined
-          ? { streaming, link, headingSlug }
+        streaming || link !== undefined || headingSlug !== undefined || htmlText
+          ? { streaming, link, headingSlug, htmlText }
           : undefined,
       ),
-    [text, streaming, link, headingSlug],
+    [text, streaming, link, headingSlug, htmlText],
   );
 });

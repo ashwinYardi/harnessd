@@ -50,9 +50,9 @@ import { Spinner } from "./ui/spinner.tsx";
 
 /** The step entrance: the New message motion (260 ms, --ease-out); reduced motion stills it. */
 const ENTER = "animate-chat-entry motion-reduce:animate-none";
-/** Hover 140 ms and press 100 ms on a row (motion.md); reduced motion changes at once. */
+/** Hover 140 ms; press scales to 0.97 over 100 ms, as a button (motion.md); reduced motion has no scale and no transition. */
 const ROW =
-  "transition-[background-color,scale] duration-(--dur-hover) ease-(--ease-out) hover:bg-muted active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100";
+  "[transition:background-color_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-muted active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-none";
 
 /**
  * The daemon's live progress for quiet subagents (D-107, MET-1055), by call id: when the

@@ -2,9 +2,12 @@
 // Explored and Called-n groups, the live checklist, a subagent with nested children, a ctl
 // card, and the status line with its tokens and stop hint. The fold renders from a built
 // group item, so no daemon and no stream are involved.
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import type { ToolKind } from "@harnessd/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { compile } from "tailwindcss";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { GroupItem } from "../lib/chatCards.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
@@ -165,6 +168,104 @@ test("a tool row is one line with a mark, a label and a duration, and its output
   expect(row?.textContent).toContain("line 5");
   expect(row?.querySelector('[data-slot="activity-preview"]')).toBeNull();
 });
+
+test("a tool row press is a button press: scale 0.97 over --dur-press, not the hover time (QA C2)", async () => {
+  await show(fold([call("run", "Bash", "Ran pnpm test", { result: "ok" })]), false);
+  await click(q('[data-slot="coordinator-thinking"] button'));
+  const line = q('[data-slot="activity-tool"]')?.querySelector("button");
+  const cls = line?.className ?? "";
+  expect(cls).toContain("active:scale-[0.97]");
+  expect(cls).not.toContain("active:scale-[0.99]");
+  expect(cls).toContain("scale_var(--dur-press)_var(--ease-out)");
+  expect(cls).not.toMatch(/(^|\s)duration-\(--dur-hover\)/);
+  expect(cls).toContain("motion-reduce:transition-none");
+  expect(cls).toContain("motion-reduce:active:scale-none");
+});
+
+/**
+ * Builds the real Tailwind CSS for an element's own classes and puts it in the page. happy-dom
+ * has no `:active` state, so the sheet reads `:active` as `[data-held]`: a test holds a row by
+ * setting that attribute on pointer down. Every other selector and media query stays as built.
+ */
+async function styleFor(el: HTMLElement): Promise<HTMLStyleElement> {
+  const require = createRequire(`${process.cwd()}/package.json`);
+  const compiler = await compile('@import "tailwindcss/utilities";', {
+    base: process.cwd(),
+    loadStylesheet: async (id, base) => {
+      const path = require.resolve(
+        id === "tailwindcss/utilities" ? "tailwindcss/utilities.css" : id,
+      );
+      return { path, base, content: readFileSync(path, "utf8") };
+    },
+  });
+  const style = document.createElement("style");
+  style.textContent = compiler
+    .build(el.className.split(/\s+/))
+    .replace(/(?<!\\):active/g, "[data-held]");
+  document.head.appendChild(style);
+  return style;
+}
+
+/** Holds a row as a pointer does: pointer down sets the held state, pointer up clears it. */
+function hold(el: HTMLElement): () => void {
+  el.addEventListener("pointerdown", () => el.setAttribute("data-held", ""));
+  el.addEventListener("pointerup", () => el.removeAttribute("data-held"));
+  el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  return () => el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+}
+
+/** The computed scale, with every way of saying "no scale" read as `none`. */
+function scaleOf(el: HTMLElement): string {
+  const value = getComputedStyle(el).scale.trim();
+  return ["", "none", "1", "100%", "100% 100%"].includes(value) ? "none" : value;
+}
+
+/** Stubs the reduced-motion media query in the page's settings for one test. */
+function reduceMotion(on: boolean): void {
+  const settings = (
+    window as unknown as {
+      happyDOM: { settings: { device: { prefersReducedMotion: string } } };
+    }
+  ).happyDOM.settings;
+  settings.device.prefersReducedMotion = on ? "reduce" : "no-preference";
+}
+
+test.each([
+  ["no preference", false, "0.97"],
+  ["reduced motion", true, "none"],
+])(
+  "a held tool row and group row read the motion.md press scale (%s): 0.97, none under reduce (QA C2)",
+  async (_name, reduce, expected) => {
+    reduceMotion(reduce);
+    await show(
+      fold([
+        call("run", "Bash", "Ran pnpm test", { result: "ok" }),
+        call("read", "Read", "Read a.ts"),
+        call("search", "Grep", 'Searched "x"'),
+      ]),
+      true,
+    );
+    const tool = q('[data-slot="activity-tool"]')?.querySelector("button");
+    const group = q('[data-slot="activity-explored"]')?.querySelector("button");
+    if (!tool || !group) throw new Error("no tool row or group row");
+    expect(tool.textContent).toContain("Ran the tests");
+    expect(group.textContent).toContain("Explored");
+    // A button row is a button in motion.md's Press row (0.97), not a card (0.985).
+    for (const row of [tool, group]) {
+      const style = await styleFor(row);
+      try {
+        expect(scaleOf(row)).toBe("none");
+        const release = hold(row);
+        expect(scaleOf(row)).toBe(expected);
+        release();
+        expect(scaleOf(row)).toBe("none");
+      } finally {
+        style.remove();
+      }
+    }
+    reduceMotion(false);
+  },
+);
 
 test("an error shows its mark and its word, not colour alone", async () => {
   await show(

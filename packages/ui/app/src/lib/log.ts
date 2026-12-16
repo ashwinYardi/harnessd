@@ -110,3 +110,73 @@ export function projectLines<T extends Pick<LogLine, "text">>(
     return owner === undefined || owner === project;
   });
 }
+
+/** One row of the folded log (MET-1069): a line, and how often it repeated. */
+export type FoldedLine<T extends LogLine = LogLine> = T & {
+  /** How many lines this row stands for: 1 when the line did not repeat. */
+  count: number;
+  /** When the first of them came. */
+  firstAt: string;
+};
+
+/**
+ * The Summary log (MET-1069): a line that repeats an earlier line, with the same source,
+ * level and text, folds into one row with a count. The row stands at the newest copy's
+ * place, so the order still reads by the latest time and the newest line stays at the end.
+ */
+export function foldLines<T extends LogLine>(lines: readonly T[]): FoldedLine<T>[] {
+  const keyOf = (line: T) => `${line.source}\u0000${line.level}\u0000${line.text}`;
+  const groups = new Map<string, { count: number; firstAt: string; last: number }>();
+  lines.forEach((line, index) => {
+    const key = keyOf(line);
+    const group = groups.get(key);
+    if (group === undefined) groups.set(key, { count: 1, firstAt: line.at, last: index });
+    else {
+      group.count += 1;
+      group.last = index;
+    }
+  });
+  const out: FoldedLine<T>[] = [];
+  lines.forEach((line, index) => {
+    const group = groups.get(keyOf(line));
+    if (group === undefined || group.last !== index) return;
+    out.push({ ...line, count: group.count, firstAt: group.firstAt });
+  });
+  return out;
+}
+
+/** Where the Logs density choice lives (MET-1069): summary folds repeats, full shows all. */
+export const LOG_DENSITY_KEY = "harnessd.logs.density";
+
+/** The stored Logs density: true for full; anything else, or no storage, is summary. */
+export function readLogFull(): boolean {
+  try {
+    return localStorage.getItem(LOG_DENSITY_KEY) === "full";
+  } catch {
+    return false;
+  }
+}
+
+/** Keeps the Logs density; a full or missing storage keeps it for this page only. */
+export function writeLogFull(full: boolean): void {
+  try {
+    localStorage.setItem(LOG_DENSITY_KEY, full ? "full" : "summary");
+  } catch {
+    // The choice still holds until the page reloads.
+  }
+}
+
+/**
+ * A log line's tone (MET-1069), in the one status vocabulary: a line about work that needs
+ * the owner or is blocked is cue, as Studio and the Board show it; a line about a harness hold
+ * is limited, with the limited ring; another warn line, such
+ * as a failed run or a timeout, keeps the hold tone; the rest are plain.
+ */
+export function lineTone(
+  line: Pick<LogLine, "level" | "text">,
+): "cue" | "limited" | "warn" | "info" {
+  if (/\b(needs input|needs a human|blocked)\b/i.test(line.text)) return "cue";
+  // A hold on the harnesses is limited, as the header, Studio and Team mark it.
+  if (/\b(limited|is held)\b/i.test(line.text)) return "limited";
+  return line.level === "warn" ? "warn" : "info";
+}

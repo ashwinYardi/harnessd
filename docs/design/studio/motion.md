@@ -24,11 +24,12 @@ All values come from the motion tokens in tokens.md.
 | Copy confirm | The owner copies a code block (click, Enter or Space on Copy; MET-377) | 180 ms | `--ease-out` | The check icon grows in from 60 percent scale and fades in; the label reads Copied in `--go-text` for 1.5 s, then returns to Copy | The check and the word show at once |
 | Hover | Pointer over a row, card, button or select | 140 ms | `--ease-out` | Background and border colour; cards gain `--shadow-2` | No transition; the colour changes at once |
 | Press | Pointer down on a button or card | 100 ms | `--ease-out` | Scale to 0.97 (cards 0.985) | No scale |
+| Busy spinner | A job the owner started runs: a button's write, a harness install or sign-in, a live tool call (MET-1069) | 1000 ms turn, only while that job runs | linear | The loader icon turns beside the words that say what runs. It goes when the job ends. It is a wait mark, not ambient motion: nothing turns while no job runs | The icon shows, still. The words keep the meaning |
 | Theme change | The owner presses T | 180 ms | `--ease-out` | Background and text colour | Changes at once |
 
 ## Rules
 
-- One ambient loop only: the working ring. It runs only while the agent state is `working`.
+- One ambient loop only: the working ring. It runs only while the agent state is `working`. The busy spinner is not ambient: it turns only while the job it names runs.
 - No pulsing dots. Lamps are still. A lit cue lamp is steady, like a real cue light.
 - No bounce or elastic curves. The merge settle has one 8 percent overshoot, then rests.
 - View moves stay at 350 ms or less. Hover and press stay at 100 to 150 ms.

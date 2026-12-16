@@ -1,5 +1,5 @@
 // Settings → Harnesses shows each harness's live limit (MET-353): the windows with their
-// percent and reset time, a hold as "Limit reached until", a failed read, a harness with no
+// percent and reset time, a hold as "Limited until", a failed read, a harness with no
 // read source, and Recheck reading it again. The daemon is stubbed with fixed JSON.
 // MET-400: End hold on a held card (button, keyboard, toasts), the per-fact Recheck panel,
 // Recheck all in the header, and the palette commands the page registers.
@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { toast } from "../../components/ui/toast.tsx";
 import type { ViewCommand } from "../../lib/commands.ts";
 import { resetClock } from "../../lib/limits.ts";
+import { expectReducedMotion } from "../../lib/motion-check.ts";
 import { Harnesses } from "./Harnesses.tsx";
 
 const hour = 3_600_000;
@@ -280,6 +281,27 @@ test("before the first limit read answers, each card shows a skeleton", async ()
   expect(section("codex").querySelector("[data-slot=limit-loading]")).toBeNull();
 });
 
+test("while the harness list loads, a visible line says what is loading next to the skeleton (QA C1)", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    if (new URL(String(input), "http://x").pathname === "/api/harnesses") await gate;
+    return fetchStub(input);
+  });
+  await render();
+  const loading = container?.querySelector<HTMLElement>("[data-slot=harnesses-loading]");
+  expect(loading).not.toBeNull();
+  expect(loading?.getAttribute("aria-hidden")).toBeNull();
+  expect(loading?.getAttribute("aria-busy")).toBe("true");
+  const status = loading?.querySelector('[role="status"]');
+  expect(status?.textContent).toBe("Checking the harnesses");
+  release();
+  await settle();
+  expect(container?.querySelector("[data-slot=harnesses-loading]")).toBeNull();
+});
+
 /** The Limits section of one harness card. */
 const section = (id: string): HTMLElement => {
   const el = container?.querySelector<HTMLElement>(`section[aria-labelledby="limits-${id}"]`);
@@ -308,12 +330,13 @@ test("each window shows its percent as a number and a bar, its length and its re
   expect(section("claude-code").textContent).toContain("Current session · 5 h");
 });
 
-test("a held harness shows 'Limit reached until' with the cue lamp, never colour alone", async () => {
+test("a held harness shows 'Limited until' with the limited ring, never colour alone", async () => {
   await render();
   const claude = section("claude-code");
   const held = claude.querySelector<HTMLElement>("[data-slot=agent-state]");
-  expect(held?.textContent).toBe(`Limit reached until ${resetClock(HOLD_UNTIL, new Date())}`);
-  expect(held?.dataset.state).toBe("blocked");
+  expect(held?.textContent).toBe(`Limited until ${resetClock(HOLD_UNTIL, new Date())}`);
+  // Limited, as everywhere else in the app: cue red is only for needs you and blocked.
+  expect(held?.dataset.state).toBe("limited");
   // The ISO end is on hover, as for a reset time.
   expect(held?.parentElement?.getAttribute("title")).toBe(HOLD_UNTIL);
   expect(held?.querySelector("[data-slot=agent-state-lamp]")).not.toBeNull();
@@ -422,7 +445,7 @@ test("End hold ends the hold: the lamp and the button go and Recheck takes the f
   expect(toasts.some((t) => t.type === "success" && String(t.title).includes("hold ended"))).toBe(
     true,
   );
-  expect(claude.textContent).not.toContain("Limit reached until");
+  expect(claude.textContent).not.toContain("Limited until");
   expect(endHoldButtons()).toHaveLength(0);
   expect(document.activeElement).toBe(claude.querySelector("#recheck-claude-code"));
 });
@@ -464,7 +487,7 @@ test("a no_hold answer reports the no-op toast and leaves the hold on the card",
   const reported = toasts.find((t) => String(t.title).startsWith("No hold"));
   expect(reported?.type).toBe("info");
   // The hold stayed in force, so the button stays and the focus does not move.
-  expect(claude.textContent).toContain("Limit reached until");
+  expect(claude.textContent).toContain("Limited until");
   expect(endHoldButtons()).toHaveLength(1);
   expect(document.activeElement?.id).not.toBe("recheck-claude-code");
 });
@@ -738,7 +761,7 @@ test("a held harness with a missing CLI still shows End hold and works by keyboa
   });
   expect(holdEndCalls).toEqual(["opencode"]);
   await settle();
-  expect(opencode.textContent).not.toContain("Limit reached until");
+  expect(opencode.textContent).not.toContain("Limited until");
   expect([...opencode.querySelectorAll("button")].some((b) => b.textContent === "End hold")).toBe(
     false,
   );
@@ -778,4 +801,35 @@ test("the installer block's Recheck is busy with its own POST and a double press
   release();
   await settle();
   expect(busyButton(installer)).toBe(false);
+});
+
+// --- MET-1069: no harness is a designed state, and reduced motion ---
+
+test("no harness CLIs is a designed state: the ring, the state word, one line and Recheck", async () => {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) =>
+    String(input).endsWith("/api/harnesses")
+      ? new Response(JSON.stringify({ harnesses: [] }), {
+          headers: { "content-type": "application/json" },
+        })
+      : fetchStub(input),
+  );
+  await render();
+  const empty = document.querySelector('[data-slot="harnesses-empty"]');
+  expect(empty?.querySelector('[data-slot="state-ring"]')).not.toBeNull();
+  expect(empty?.textContent).toContain("No harnesses");
+  expect(empty?.querySelector("button")?.textContent).toContain("Recheck");
+});
+
+test("under reduced motion a pressed Recheck all keeps its size: the press scale is motion-safe only", async () => {
+  await render();
+  const press = recheckAllButton()
+    .className.split(/\s+/)
+    .filter((c) => /active.*:scale-/.test(c));
+  expect(press.length).toBeGreaterThan(0);
+  for (const c of press) expect(c.startsWith("motion-safe:")).toBe(true);
+});
+
+test("reduced motion shows each end state at once: every Harnesses motion is a token the rule stops", async () => {
+  await render();
+  expectReducedMotion(container, 20);
 });

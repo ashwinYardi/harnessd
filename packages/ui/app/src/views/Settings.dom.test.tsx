@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App.tsx";
+import { expectReducedMotion } from "../lib/motion-check.ts";
 
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
@@ -334,13 +335,12 @@ async function scopeNames(): Promise<string[]> {
   return items.map((el) => el.querySelector('[data-slot="scope-name"]')?.textContent ?? "");
 }
 
-/** Each sub-nav's links: the desktop column and the mobile row list the same pages. */
+/** The pages' tabs (MET-1069): one row at every size, no column of its own. */
 const subNav = () => {
   const navs = [...(container?.querySelectorAll('nav[aria-label="Settings pages"]') ?? [])].map(
     (nav) => [...nav.querySelectorAll("a")].map((a) => a.textContent ?? ""),
   );
-  expect(navs.length).toBe(2);
-  expect(navs[1]).toEqual(navs[0]);
+  expect(navs.length).toBe(1);
   return navs[0] ?? [];
 };
 
@@ -575,4 +575,43 @@ test("the role picker lists the Project's roles, and an agent on a new role save
   for (let i = 0; i < 3; i++) await settle();
   expect(container?.textContent).not.toContain("Pick a role");
   expect(calls).toContain("POST /api/projects/web/team");
+});
+
+// --- MET-1069: tabs, the self-update in words, reduced motion ---
+
+test("the pages are tabs with no column of their own, and a failing page carries its dot and word", async () => {
+  await renderAt("#/settings/connections");
+  const tabs = document.querySelector('[data-slot="settings-tabs"]');
+  expect(tabs).not.toBeNull();
+  expect(tabs?.querySelector('[aria-current="page"]')?.textContent).toContain("Connections");
+  // No 14 rem side column: the page body takes the width.
+  expect(document.querySelector('nav[aria-label="Settings pages"].w-56')).toBeNull();
+});
+
+test("the self-update says when in words, with the commits on hover, not as the first line", async () => {
+  loopExtra = {
+    state: "running",
+    selfUpdate: {
+      state: "done",
+      from: "eabef00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      to: "83d60b2bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      at: "2026-12-15T13:08:00.000Z",
+    },
+  };
+  await renderAt("#/settings/connections");
+  const note = document.querySelector<HTMLElement>('[data-slot="self-update"]');
+  expect(note?.textContent?.startsWith("Updated ")).toBe(true);
+  expect(note?.querySelector("time")).not.toBeNull();
+  expect(note?.getAttribute("title")).toBe("Commit eabef00 to 83d60b2");
+  // The commits are for hover and a screen reader only.
+  const shown = [...(note?.childNodes ?? [])]
+    .filter((n) => !(n instanceof HTMLElement && n.classList.contains("sr-only")))
+    .map((n) => n.textContent)
+    .join("");
+  expect(shown).not.toContain("eabef00");
+});
+
+test("reduced motion shows each end state at once: every Settings motion is a token the rule stops", async () => {
+  await renderAt("#/settings/connections");
+  expectReducedMotion(document.querySelector('section[aria-label="Settings"]'), 20);
 });
