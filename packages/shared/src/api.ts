@@ -140,8 +140,10 @@ export interface LinearAdoption {
   adopted_at?: string;
   /** True when the saved `[linear]` table counts as adopted (linear.adopted is ok). */
   adopted: boolean;
-  /** Why `linear.adopted` is not ok, when the check says so. */
+  /** Why `linear.adopted` is not ok, when the check says so; the linear.key detail when it waits on the key. */
   reason?: string;
+  /** True when no Linear key resolves, so no proposal can run yet (MET-1085). Absent otherwise. */
+  keyMissing?: boolean;
   /** The workflow states the adopt call created, by harnessd key. */
   createdStates?: Partial<Record<LinearStateKey, string>>;
 }

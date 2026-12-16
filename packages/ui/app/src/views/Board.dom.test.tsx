@@ -1370,7 +1370,8 @@ test("under a Project with an adopted Linear mapping, a column shows its Linear 
   expect(linear("in-progress")).toBeUndefined();
 });
 
-test("a mapping not yet adopted leaves the column names alone", async () => {
+test("a rate-limited answer with saved states still shows the Linear state names (MET-1085)", async () => {
+  // D-094, D-098: during a rate limit adopted is false, but the saved map is the one the loop uses.
   reads["/api/projects"] = {
     projects: [
       { name: "pend", repos: ["/work/pend"], workingRepo: "/work/pend", state: "running" },
@@ -1380,8 +1381,25 @@ test("a mapping not yet adopted leaves the column names alone", async () => {
     team_id: "ENG",
     states: { ready: "Todo" },
     adopted: false,
+    reason: "Linear limited until 2026-12-16T10:00:00.000Z",
   };
   location.hash = "#/p/pend/board";
+  await renderBoard();
+  expect(
+    col("ready")
+      ?.querySelector('[data-slot="col-linear"]')
+      ?.textContent?.replace(", Linear state ", ""),
+  ).toBe("Todo");
+});
+
+test("an answer with no saved states leaves the column names alone", async () => {
+  reads["/api/projects"] = {
+    projects: [
+      { name: "bare", repos: ["/work/bare"], workingRepo: "/work/bare", state: "running" },
+    ],
+  };
+  reads["/api/projects/bare/linear/adoption"] = { team_id: "ENG", adopted: false };
+  location.hash = "#/p/bare/board";
   await renderBoard();
   expect(col("ready")).not.toBeNull();
   expect(q('[data-slot="col-linear"]')).toBeNull();

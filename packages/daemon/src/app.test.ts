@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
@@ -1817,6 +1817,149 @@ test("GET adoption follows the linear.adopted check, not adopted_at alone (MET-4
     assert.equal(body.adopted, false);
     assert.match(body.reason ?? "", /no key/);
   } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("GET adoption names the linear.key detail and keyMissing when no key resolves (MET-1085)", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      "",
+    ].join("\n"),
+  });
+  const waitingOnKey =
+    (key: Check): (() => Promise<Check[]>) =>
+    async () => [
+      key,
+      {
+        id: "linear.adopted",
+        state: "missing",
+        detail: "not checked",
+        fix: "Fix linear.key first.",
+      },
+    ];
+
+  const noKey = await makeApp({
+    files,
+    checks: waitingOnKey({
+      id: "linear.key",
+      state: "missing",
+      detail: "no key is saved and LINEAR_API_KEY is not set",
+      fix: "Paste a Linear personal API key in Settings.",
+    }),
+  });
+  const noKeyDaemon = await startDaemon({ routes: noKey.app.routes });
+  try {
+    const answer = await fetch(`${noKeyDaemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(await answer.json(), {
+      team_id: "OPS",
+      adopted: false,
+      reason: "no key is saved and LINEAR_API_KEY is not set",
+      keyMissing: true,
+    });
+  } finally {
+    await noKeyDaemon.close();
+    noKey.app.close();
+  }
+
+  // A key that resolves but Linear rejects names the cause, and keeps keyMissing out.
+  const rejected = await makeApp({
+    key: "lin_api_project",
+    files,
+    checks: waitingOnKey({
+      id: "linear.key",
+      state: "fail",
+      detail: "Linear rejected the key (env)",
+      fix: "Create a new personal API key in Linear.",
+    }),
+  });
+  const rejectedDaemon = await startDaemon({ routes: rejected.app.routes });
+  try {
+    const body = (await (
+      await fetch(`${rejectedDaemon.url}/api/projects/app/linear/adoption`)
+    ).json()) as Record<string, unknown>;
+    assert.equal(body.adopted, false);
+    assert.equal(body.reason, "Linear rejected the key (env)");
+    assert.equal("keyMissing" in body, false);
+  } finally {
+    await rejectedDaemon.close();
+    rejected.app.close();
+  }
+
+  // A rate limit is no wait on the key: the reason stays the adopted check's own detail.
+  const limitedDetail = "Linear limited until 2026-12-16T10:00:00.000Z";
+  const limited = await makeApp({
+    key: "lin_api_project",
+    files,
+    checks: async () => [
+      { id: "linear.key", state: "warn", detail: limitedDetail, fix: "Wait for the reset." },
+      { id: "linear.adopted", state: "warn", detail: limitedDetail, fix: "Wait for the reset." },
+    ],
+  });
+  const limitedDaemon = await startDaemon({ routes: limited.app.routes });
+  try {
+    const body = (await (
+      await fetch(`${limitedDaemon.url}/api/projects/app/linear/adoption`)
+    ).json()) as Record<string, unknown>;
+    assert.equal(body.reason, limitedDetail);
+    assert.equal("keyMissing" in body, false);
+  } finally {
+    await limitedDaemon.close();
+    limited.app.close();
+  }
+});
+
+test("GET adoption answers keyMissing when the saved key file cannot be read (MET-1085 R1)", {
+  skip: process.getuid?.() === 0 ? "root reads any file" : false,
+}, async () => {
+  let keyFile = "";
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => {
+    keyFile = join(globalDir, "secrets", "linear.api_key");
+    return {
+      [join(globalDir, "projects", "app", "config.toml")]: [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n"),
+      [keyFile]: "lin_api_saved",
+    };
+  };
+  // The status check turns the read failure into the linear.key detail (status.ts lookup).
+  const detail = "could not read the secret: EACCES: permission denied";
+  const { app } = await makeApp({
+    files,
+    checks: async () => [
+      { id: "linear.key", state: "fail", detail, fix: "Fix the key named above." },
+      {
+        id: "linear.adopted",
+        state: "missing",
+        detail: "not checked",
+        fix: "Fix linear.key first.",
+      },
+    ],
+  });
+  await chmod(dirname(keyFile), 0o700);
+  await chmod(keyFile, 0o000);
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(answer.status, 200);
+    const body = (await answer.json()) as Record<string, unknown>;
+    assert.equal(body.adopted, false);
+    assert.equal(body.keyMissing, true);
+    assert.match(String(body.reason), /EACCES/);
+  } finally {
+    await chmod(keyFile, 0o600);
     await daemon.close();
     app.close();
   }
