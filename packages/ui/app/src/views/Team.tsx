@@ -93,8 +93,8 @@ const GROUP_SPAN = {
  * foot). The group is a row subgrid too, so the cards of groups side by side line up their
  * head, run and foot rows (the comp). One value per column count: 1, 2 and 3 columns.
  */
-function groupRows(count: number): CSSProperties {
-  const rows = (cols: number) => 1 + 3 * Math.ceil(count / cols);
+function groupRows(count: number, span: GroupSpan): CSSProperties {
+  const rows = (cols: number) => 1 + 3 * Math.ceil(count / Math.min(span, cols));
   return {
     "--group-rows-1": rows(1),
     "--group-rows-2": rows(2),
@@ -103,6 +103,45 @@ function groupRows(count: number): CSSProperties {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** How many grid columns a role group spans at most: one per card, up to the row of three. */
+type GroupSpan = 1 | 2 | 3;
+const spanOf = (count: number): GroupSpan => Math.min(Math.max(count, 1), 3) as GroupSpan;
+
+/** The groups' layout on screen: their order and each one's span. */
+export interface GroupLayout {
+  order: readonly string[];
+  span: ReadonlyMap<string, GroupSpan>;
+}
+
+export const layoutOf = (groups: readonly { id: string; span: GroupSpan }[]): GroupLayout => ({
+  order: groups.map((g) => g.id),
+  span: new Map(groups.map((g) => [g.id, g.span])),
+});
+
+/**
+ * The role groups to draw (MET-1081, review R2 and R3). With no card pinned, every group
+ * with an agent, at the span its cards need. While a card is pinned, the layout from before
+ * the pin holds, so nothing moves the pinned card: a group that was not on screen and sorts
+ * before the pinned card's group waits until release, and each group keeps its span (new
+ * cards wrap inside it, after the pinned card). On release the true layout returns.
+ */
+export function heldGroups<G extends { id: string; rows: readonly AgentView[] }>(
+  shown: readonly G[],
+  pinned: readonly string[],
+  before: GroupLayout | undefined,
+): Array<G & { span: GroupSpan }> {
+  const live = shown.filter((g) => g.rows.length > 0);
+  const at =
+    before === undefined || pinned.length === 0
+      ? -1
+      : Math.max(...pinned.map((k) => live.findIndex((g) => g.rows.some((r) => r.name === k))));
+  if (before === undefined || at < 0)
+    return live.map((g) => ({ ...g, span: spanOf(g.rows.length) }));
+  return live
+    .filter((g, i) => i >= at || before.order.includes(g.id))
+    .map((g) => ({ ...g, span: before.span.get(g.id) ?? spanOf(g.rows.length) }));
+}
 
 /** One role's cards (MET-1081): a group per role that has an agent. */
 interface RoleGroup {
@@ -749,13 +788,18 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
   // new group only at release — while every card still renders its latest live state. An
   // open menu counts as focus, so a save never moves a card.
   const groups = useMemo(() => snapshot && roleGroups(snapshot.agents, roles), [snapshot, roles]);
-  const { shown, rowProps } = usePin<AgentView, RoleGroup>(
+  const { shown, rowProps, pinned } = usePin<AgentView, RoleGroup>(
     groups,
     (agent) => agent.name,
     // Order only (review R3): a held card renders its latest live state, so a run start
     // or finish above an open picker shows at once instead of waiting for the release.
     PIN_STACKED,
   );
+  // The layout from the last render with no pin: while a card is pinned, the groups keep
+  // their order and spans from it (review R2, R3).
+  const unpinnedLayout = useRef<GroupLayout | undefined>(undefined);
+  const drawn = heldGroups(shown ?? [], pinned, unpinnedLayout.current);
+  if (pinned.length === 0) unpinnedLayout.current = layoutOf(drawn);
   const kindOfRole = (role: string, rows: readonly AgentView[]) =>
     roles?.find((r) => r.name === role)?.kind ??
     (rows[0] === undefined ? undefined : agentKind(rows[0], roles));
@@ -1078,17 +1122,18 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
           <div className={GRID}>
-            {shown?.map((group) =>
+            {drawn.map((group) =>
               group.rows.length === 0 ? null : (
                 <section
                   aria-labelledby={`role-group-${group.id}`}
                   className={cn(
                     "grid min-w-0 grid-cols-subgrid grid-rows-subgrid row-span-(--group-rows-1) sm:row-span-(--group-rows-2) xl:row-span-(--group-rows-3)",
-                    GROUP_SPAN[Math.min(group.rows.length, 3) as 1 | 2 | 3],
+                    GROUP_SPAN[group.span],
                   )}
                   data-role-group={group.id}
+                  data-span={group.span}
                   key={group.id}
-                  style={groupRows(group.rows.length)}
+                  style={groupRows(group.rows.length, group.span)}
                 >
                   <RoleGroupHead
                     count={group.rows.length}

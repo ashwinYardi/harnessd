@@ -369,7 +369,9 @@ the order of `GET /api/roles` (the presets first, then the custom roles by name)
 heading names the role, its kind in words when it differs (`docs · builder`) and its agent
 count. The coordinator keeps its own group. Inside a group the agents snapshot's order holds.
 The groups stack in one list for the pin rule, so the card under the pointer or focus keeps its
-place, and an agent that changes role moves to its new group only when the pin clears. Next to
+place, and an agent that changes role moves to its new group only when the pin clears. While a
+card is pinned, each group keeps its column span (new cards wrap inside it), and a group that
+gains its first agent above the pinned card waits for the release. Next to
 the role chip, one plain word shows the agent's level, Junior or Senior, in the meta ink; a
 missing level reads Senior (D-090, D-101). With no teammates, the empty state lists the roles
 there are to staff. Each teammate is a character
@@ -422,7 +424,8 @@ goes under them, in one column.
 
 Undo is the one write. `U`, the Undo button (a 44 px target) or the palette's Undo workflow
 change open one dialog. It names the version it makes and the stages it changes back; Enter
-confirms and Esc cancels. At version 1 the button and the command are off, with the line
+confirms and Esc cancels. The undo names the version the owner saw when the dialog opened, also
+for the owner confirm, so a change saved meanwhile gets `409 stale_workflow`, not a silent undo. At version 1 the button and the command are off, with the line
 Nothing to undo; a `409 nothing_to_undo` says the same. A `409 weakens_gate` lists the weakened
 stages and offers a separate Confirm as owner, which sends the undo again with
 `ownerConfirmed: true`; Enter never confirms a weakening. A `409 stale_workflow` reads again and

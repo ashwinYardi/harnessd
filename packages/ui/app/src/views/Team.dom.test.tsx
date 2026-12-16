@@ -585,6 +585,59 @@ test("an agent that changes role moves to its new group only after the pin clear
   await push("agents", AGENTS);
 });
 
+/** Focus enters a card, so it pins; `leave` takes focus out again. */
+async function focusCard(name: string, leave = false): Promise<void> {
+  await act(async () => {
+    card(name)?.dispatchEvent(new FocusEvent(leave ? "focusout" : "focusin", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("a role that gains its first agent above a pinned card waits for the release (review R2)", async () => {
+  const noBackend = { ...AGENTS, agents: AGENTS.agents.filter((a) => a.name !== "backend") };
+  await renderTeam();
+  await push("agents", noBackend);
+  expect(roleGroups().map((g) => g.role)).toEqual(["coordinator", "frontend", "qa"]);
+  await focusCard("qa");
+  const before = cards().map((c) => c.getAttribute("data-agent-name"));
+  // backend gains its agent again: its group sorts above the pinned qa card.
+  await push("agents", AGENTS);
+  expect(roleGroups().map((g) => g.role)).toEqual(["coordinator", "frontend", "qa"]);
+  expect(cards().map((c) => c.getAttribute("data-agent-name"))).toEqual(before);
+  await focusCard("qa", true);
+  expect(roleGroups().map((g) => g.role)).toEqual(["coordinator", "backend", "frontend", "qa"]);
+});
+
+test("a pinned card's group keeps its span while teammates join it (review R3)", async () => {
+  await renderTeam();
+  const span = (role: string) =>
+    container?.querySelector(`[data-role-group="${role}"]`)?.getAttribute("data-span");
+  expect(span("coordinator")).toBe("1");
+  expect(span("backend")).toBe("1");
+  await focusCard("backend");
+  const two = ["scout", "ranger"].map((name) => ({
+    name,
+    role: "backend",
+    harness: "claude-code",
+    runs: [],
+  }));
+  await push("agents", { ...AGENTS, agents: [...AGENTS.agents, ...two] });
+  // The group spans one column still: the new cards wrap under the pinned one.
+  expect(span("backend")).toBe("1");
+  expect(roleGroups().find((g) => g.role === "backend")?.names).toEqual([
+    "backend",
+    "scout",
+    "ranger",
+  ]);
+  const section = container?.querySelector<HTMLElement>('[data-role-group="backend"]');
+  expect(section?.style.getPropertyValue("--group-rows-3")).toBe("10");
+  await focusCard("backend", true);
+  // Released: the group takes the row of three.
+  expect(span("backend")).toBe("3");
+  expect(section?.style.getPropertyValue("--group-rows-3")).toBe("4");
+  await push("agents", AGENTS);
+});
+
 test("with no teammates, the empty state lists the roles there are to staff", async () => {
   const agents = READS["/api/agents"];
   READS["/api/agents"] = { ...AGENTS, agents: [] };

@@ -394,6 +394,49 @@ test("a stale_workflow answer reads again and says which version shows", async (
   expect(undos.length).toBe(1);
 });
 
+/** Another surface saves version 5, and the window gains focus, so the view reads it. */
+async function editAndRefocus(): Promise<void> {
+  WORKFLOW = { ...V3, version: 5, basedOn: 3 };
+  HISTORY = history([V1, V2, V3, { ...V3, version: 4 }, { ...V3, version: 5, basedOn: 3 }]);
+  await act(async () => {
+    dispatchEvent(new Event("focus"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+}
+
+test("an edit and a refocus before Enter: the undo still names the version the owner saw (review R1)", async () => {
+  answers = [{ status: 409, body: { error: "stale_workflow", message: "stale", current: 5 } }];
+  await render();
+  await key("u");
+  await editAndRefocus();
+  // The dialog still offers the undo the owner opened; the send names version 3.
+  expect(dialog()?.textContent).toContain("version 4");
+  await key("Enter", dialog() ?? document.body);
+  expect(undos).toEqual([{ revision: 3 }]);
+  expect(dialog()).toBeNull();
+  expect(view()?.textContent).toContain("The workflow changed; showing version 5");
+});
+
+test("an edit and a refocus before the owner confirm: the confirm names the same version (review R1)", async () => {
+  answers = [
+    { status: 409, body: { error: "weakens_gate", message: "weakens", stages: ["review"] } },
+    { status: 409, body: { error: "stale_workflow", message: "stale", current: 5 } },
+  ];
+  await render();
+  await key("u");
+  await key("Enter", dialog() ?? document.body);
+  expect(dialog()?.querySelector('[data-slot="workflow-weakened"]')?.textContent).toContain(
+    "Review",
+  );
+  await editAndRefocus();
+  await click(byText(dialog(), "Confirm as owner"));
+  expect(undos).toEqual([{ revision: 3 }, { revision: 3, ownerConfirmed: true }]);
+  // Nothing is applied silently: the stale answer reads again and says so.
+  expect(dialog()).toBeNull();
+  expect(view()?.textContent).toContain("The workflow changed; showing version 5");
+});
+
 test("a 5xx undo shows the error state with Retry, and never retries the write", async () => {
   answers = [{ status: 500, body: { message: "disk full" } }];
   await render();

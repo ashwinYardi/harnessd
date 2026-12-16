@@ -82,11 +82,18 @@ type Read =
   | { status: "ready"; current: WorkflowView; history: WorkflowHistoryView };
 
 /** The undo dialog's step: confirm, sending, or the owner confirm a weakening needs. */
+/**
+ * Each step keeps the revision the owner saw when the dialog opened (review R1): a focus
+ * read can move the view to a newer version while the dialog is open, and the undo must
+ * still name the old one, so the daemon answers stale_workflow instead of undoing a change
+ * the owner never saw. The owner confirm sends the same revision.
+ */
 type UndoStep =
-  | { step: "confirm"; plan: UndoPlan; busy: boolean }
+  | { step: "confirm"; plan: UndoPlan; revision: number; busy: boolean }
   | {
       step: "weakens";
       plan: UndoPlan;
+      revision: number;
       stages: WorkflowStageId[];
       text: string;
       busy: boolean;
@@ -412,10 +419,10 @@ export function Workflow({ setViewCommands, projects }: ShellContext) {
   );
 
   const openUndo = useCallback(() => {
-    if (plan === undefined || writeFault !== undefined) return;
+    if (plan === undefined || ready === undefined || writeFault !== undefined) return;
     setNotice(undefined);
-    setUndo({ step: "confirm", plan, busy: false });
-  }, [plan, writeFault]);
+    setUndo({ step: "confirm", plan, revision: ready.current.version, busy: false });
+  }, [plan, ready, writeFault]);
 
   // U opens the undo dialog while this view shows, never while typing or in a dialog.
   useEffect(() => {
@@ -437,8 +444,8 @@ export function Workflow({ setViewCommands, projects }: ShellContext) {
 
   /** Sends the undo once. A weakening asks the owner; nothing is ever re-sent on its own. */
   const send = async (ownerConfirmed: boolean) => {
-    if (!ready || undo === undefined || undo.busy) return;
-    const revision = ready.current.version;
+    if (undo === undefined || undo.busy) return;
+    const revision = undo.revision;
     setUndo({ ...undo, busy: true });
     try {
       const answer = await undoWorkflow(selectedProject(), revision, ownerConfirmed);
@@ -456,6 +463,7 @@ export function Workflow({ setViewCommands, projects }: ShellContext) {
           setUndo({
             step: "weakens",
             plan: undo.plan,
+            revision,
             stages: answer.stages,
             text: answer.message,
             busy: false,
