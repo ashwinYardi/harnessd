@@ -2118,7 +2118,10 @@ test("a drop on another step moves the dragged step", async () => {
 
 test("Add fallback offers only installed harnesses not already in the order", async () => {
   const cardWith = (id: string, state: string) => {
-    const base = (HARNESS_CARDS.harnesses as Array<{ id: string }>).find((h) => h.id === id);
+    const base = (HARNESS_CARDS.harnesses as Array<{ id: string }>).find((h) => h.id === id) ?? {
+      id,
+      name: id,
+    };
     return { ...base, checks: [{ id: `harness.${id}.cli`, state, detail: "", fix: "" }] };
   };
   const cardsOpencodeMissing = {
@@ -2126,6 +2129,7 @@ test("Add fallback offers only installed harnesses not already in the order", as
       cardWith("claude-code", "ok"),
       cardWith("codex", "ok"),
       cardWith("opencode", "missing"),
+      cardWith("antigravity", "missing"),
     ],
   };
   await withChain(

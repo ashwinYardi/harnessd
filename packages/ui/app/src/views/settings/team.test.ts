@@ -126,10 +126,33 @@ test("the add menu offers installed harnesses that are not in the order", () => 
       id,
       { id, checks: state ? [{ id: `harness.${id}.cli`, state }] : [] } as unknown as HarnessCard,
     ] as const;
-  const cards = new Map([card("claude-code"), card("codex", "missing"), card("opencode", "ok")]);
+  const cards = new Map([
+    card("claude-code"),
+    card("codex", "missing"),
+    card("opencode", "ok"),
+    card("antigravity", "missing"),
+  ]);
   assert.deepEqual(addableHarnesses(cards, "claude-code", []), ["opencode"]);
   assert.deepEqual(
     addableHarnesses(cards, "opencode", [{ harness: "claude-code", model: "" }]),
     [],
   );
+});
+
+test("the add menu offers antigravity once its CLI is installed", () => {
+  const card = (id: string, state: string) =>
+    [
+      id,
+      {
+        id,
+        checks: [{ id: `harness.${id}.cli`, state }],
+      } as unknown as HarnessCard,
+    ] as const;
+  const cards = new Map([
+    card("claude-code", "ok"),
+    card("codex", "missing"),
+    card("opencode", "missing"),
+    card("antigravity", "ok"),
+  ]);
+  assert.deepEqual(addableHarnesses(cards, "claude-code", []), ["antigravity"]);
 });
