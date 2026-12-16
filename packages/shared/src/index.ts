@@ -55,6 +55,7 @@ export const CODEX_EFFORTS = [
 export const HARNESS_EFFORTS: Readonly<Partial<Record<HarnessId, readonly string[]>>> = {
   "claude-code": CLAUDE_CODE_EFFORTS,
   codex: CODEX_EFFORTS,
+  antigravity: ["none", "low", "medium", "high", "xhigh", "max"],
 };
 
 /** The effort levels a harness takes; empty when it has no separate effort. */

@@ -5,7 +5,7 @@
 
 import { access, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import {
   type Check,
   type CheckState,
@@ -18,6 +18,13 @@ import {
   resolveTaskSource,
   windowLength,
 } from "@harnessd/shared";
+import {
+  AGY_INSTALL,
+  AGY_MIN_VERSION,
+  agyEnv,
+  agyHome,
+  agyLoginCommand,
+} from "../adapters/antigravity.ts";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveFallbacks } from "../config/merge.ts";
 import { findProjectForRepo, loadConfigForRepo } from "../config/project.ts";
@@ -212,10 +219,11 @@ function run(
   deadline: number,
   cmd: string,
   args: readonly string[],
+  env = ctx.env,
 ): Promise<ExecResult> {
   const left = deadline - Date.now();
   if (left <= 0) return Promise.resolve({ code: 124, stdout: "", stderr: timedOut(ctx.timeoutMs) });
-  return ctx.exec(cmd, args, { cwd: ctx.o.repoDir, env: ctx.env, timeoutMs: left });
+  return ctx.exec(cmd, args, { cwd: ctx.o.repoDir, env, timeoutMs: left });
 }
 
 /**
@@ -229,6 +237,12 @@ async function locate(
   harness?: HarnessId,
 ): Promise<{ path: string } | { absent: string }> {
   const configured = harness ? ctx.config?.harnesses[harness]?.bin : undefined;
+  if (harness === "antigravity") {
+    const candidate = configured || ctx.env[envBin]?.trim();
+    if (candidate && (!isAbsolute(candidate) || basename(candidate) !== bin)) {
+      return { absent: "agy binary override must be an absolute path ending in agy" };
+    }
+  }
   if (configured) {
     return (await ctx.isExec(configured))
       ? { path: configured }
@@ -423,6 +437,26 @@ const HARNESS_SPECS: Partial<Record<HarnessId, HarnessSpec>> = {
     minVersion: CODEX_MIN_VERSION,
     loginArgs: ["login"],
   },
+  antigravity: {
+    bin: "agy",
+    envBin: "HARNESSD_AGY_BIN",
+    setup: {
+      kind: "self",
+      install: AGY_INSTALL,
+      missing: `Install it: ${AGY_INSTALL}`,
+      updateArgs: ["update"],
+    },
+    status: ["login", "--status"],
+    signedIn: (_stdout, code) =>
+      code === 0
+        ? { state: "ok", detail: "signed in" }
+        : code === 1
+          ? { state: "fail", detail: "not signed in" }
+          : { state: "warn", detail: "agy could not report sign-in status; update the CLI" },
+    login: "agy login --no-browser",
+    loginArgs: ["login", "--no-browser"],
+    minVersion: AGY_MIN_VERSION,
+  },
   opencode: {
     bin: "opencode",
     envBin: "HARNESSD_OPENCODE_BIN",
@@ -606,7 +640,7 @@ function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
           `${p}.cli`,
           "warn",
           "harnessd has no checks for this harness yet",
-          "Use claude-code, codex or opencode.",
+          "Use claude-code, codex, opencode or antigravity.",
         ),
       ],
     };
@@ -631,13 +665,21 @@ function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
 
       // Sign-in and the worktree write are independent, so one slow one does not starve the other.
       const [res, write] = await Promise.all([
-        run(ctx, deadline, path, spec.status),
+        run(
+          ctx,
+          deadline,
+          path,
+          spec.status,
+          harness === "antigravity" ? { ...ctx.env, ...agyEnv(agyHome(ctx.o.globalDir)) } : ctx.env,
+        ),
         worktreeWrite(ctx, harness, path, version, deadline),
       ]);
       const signed =
-        res.code === 124
-          ? { state: "fail" as const, detail: `sign-in check ${timedOut(ctx.timeoutMs)}` }
-          : spec.signedIn(res.stdout, res.code, ctx.config);
+        harness === "antigravity" && ctx.env.GEMINI_API_KEY
+          ? { state: "ok" as const, detail: "Gemini API key configured in the daemon environment" }
+          : res.code === 124
+            ? { state: "fail" as const, detail: `sign-in check ${timedOut(ctx.timeoutMs)}` }
+            : spec.signedIn(res.stdout, res.code, ctx.config);
       const auth =
         signed.state === "ok"
           ? ok(`${p}.auth`, signed.detail)
@@ -646,7 +688,11 @@ function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
               signed.state,
               signed.detail,
               ("fix" in signed ? signed.fix : undefined) ??
-                (signed.state === "warn" ? updateItFix(spec) : spec.login),
+                (signed.state === "warn"
+                  ? updateItFix(spec)
+                  : harness === "antigravity"
+                    ? agyLoginCommand(agyHome(ctx.o.globalDir), path)
+                    : spec.login),
             );
       return [cli, auth, versionCheck(ctx, harness, `${p}.version`, version, spec), write];
     },

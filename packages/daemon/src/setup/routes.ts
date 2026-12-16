@@ -62,6 +62,13 @@ import {
 } from "@harnessd/shared";
 import { parse } from "smol-toml";
 import {
+  AGY_CAPABILITIES,
+  agyEnv,
+  agyHome,
+  agyLoginCommand,
+  createAntigravityAdapter,
+} from "../adapters/antigravity.ts";
+import {
   CLAUDE_CODE_CAPABILITIES,
   claudeCodeModels,
   createClaudeCodeAdapter,
@@ -189,6 +196,7 @@ export type SetupRunner = (
   cmd: string,
   args: readonly string[],
   onLine: (line: string) => void,
+  env?: NodeJS.ProcessEnv,
 ) => Promise<number>;
 
 export interface SetupOptions {
@@ -269,6 +277,7 @@ export const MODEL_CHECK_TURNS: Record<SetupHarnessId, number> = {
   "claude-code": 1,
   codex: 1,
   opencode: 2,
+  antigravity: 1,
 };
 /** MET-1040: the model check route. Each Project serves its own (app.ts). */
 export const MODEL_CHECK_PATH = "/api/harnesses/:id/models/check";
@@ -285,7 +294,9 @@ export const adapterModelCheckRun: ModelCheckRun = (harness, bin, task, cwd) => 
       ? createClaudeCodeAdapter({ bin })
       : harness === "codex"
         ? createCodexAdapter({ bin })
-        : createOpenCodeAdapter({ bin });
+        : harness === "antigravity"
+          ? createAntigravityAdapter({ bin })
+          : createOpenCodeAdapter({ bin });
   return adapter.start(task, cwd).result;
 };
 
@@ -321,6 +332,30 @@ export const OPENCODE_READ_TIMEOUT_MS = 30_000;
 /** How long a model list stays fresh. */
 export const MODELS_CACHE_MS = 5 * 60_000;
 
+/** `agy models` prints `id  Display Name` in aligned columns; a lone ID uses itself as name. */
+export function parseAntigravityModels(stdout: string): { id: string; name: string }[] {
+  const rows: { id: string; name: string }[] = [];
+  const seen = new Set<string>();
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === "") continue;
+    if (
+      /^(?:available\s+models?|model(?:\s+id)?|models?|id|slug|name|display(?:\s+name)?)(?:\s*:|\s+|$)/i.test(
+        line,
+      )
+    )
+      continue;
+    const match = /^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)(?:[ \t]+(.+))?$/.exec(line);
+    if (match?.[1] === undefined) continue;
+    const id = match[1];
+    const name = (match[2] ?? id).trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, name });
+  }
+  return rows;
+}
+
 /** One fact a Recheck read: its state and line, and the value `changed` compares. */
 interface FactRead {
   state: RecheckFact["state"];
@@ -338,12 +373,13 @@ const SETUP_CAPABILITIES: Record<SetupHarnessId, HarnessCapabilities> = {
   "claude-code": CLAUDE_CODE_CAPABILITIES,
   codex: CODEX_CAPABILITIES,
   opencode: OPENCODE_CAPABILITIES,
+  antigravity: AGY_CAPABILITIES,
 };
 
 /** The real runner: no shell, inherited environment, killed after ten minutes. */
-export const spawnRunner: SetupRunner = (cmd, args, onLine) =>
+export const spawnRunner: SetupRunner = (cmd, args, onLine, env) =>
   new Promise((resolve) => {
-    const child = spawn(cmd, [...args], { stdio: ["ignore", "pipe", "pipe"], shell: false });
+    const child = spawn(cmd, [...args], { stdio: ["ignore", "pipe", "pipe"], shell: false, env });
     // At the deadline: SIGTERM, then SIGKILL 5 s later if it still runs.
     let hard: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
@@ -513,6 +549,9 @@ export function setupRoutes(options: SetupOptions): {
   const sync = options.sync ?? syncRepo;
   const workspaceFile = join(options.repoDir, ".harnessd", "config.toml");
   const globalFile = join(options.globalDir, "config.toml");
+  const antigravityHome = agyHome(options.globalDir);
+  const antigravityEnv = { ...options.env, ...agyEnv(antigravityHome) };
+
   const exec = options.exec ?? execFile;
   const now = options.now ?? Date.now;
   /** A fact's failure line: one line, env secret values masked, and never unbounded (R2, R3). */
@@ -584,7 +623,17 @@ export function setupRoutes(options: SetupOptions): {
           required: used.has(id),
           bin: config?.harnesses[id]?.bin ?? null,
           checks: checks.filter((c) => c.id.startsWith(`harness.${id}.`)),
-          commands: manualCommands(id),
+          commands: {
+            ...manualCommands(id),
+            ...(id === "antigravity"
+              ? {
+                  signin: agyLoginCommand(
+                    antigravityHome,
+                    config?.harnesses[id]?.bin ?? options.env.HARNESSD_AGY_BIN ?? "agy",
+                  ),
+                }
+              : {}),
+          },
           job: jobs.get(id) ?? null,
           capabilities: SETUP_CAPABILITIES[id],
         }),
@@ -615,6 +664,8 @@ export function setupRoutes(options: SetupOptions): {
     provider?: string,
   ): Promise<JobView> {
     const bin = runsOwnBin(harness, action) ? await loginBin(harness) : undefined;
+    const agySignin = harness === "antigravity" && action === "signin";
+    if (agySignin) await mkdir(antigravityHome, { recursive: true, mode: 0o700 });
     // Checked after the await, so two clicks never start two commands.
     if (jobs.get(harness)?.state === "running") {
       throw new HttpError(
@@ -635,7 +686,7 @@ export function setupRoutes(options: SetupOptions): {
       id: randomUUID(),
       harness,
       action,
-      command: text,
+      command: agySignin ? agyLoginCommand(antigravityHome, cmd) : text,
       state: "running",
       lines: [],
       startedAt: new Date().toISOString(),
@@ -644,19 +695,24 @@ export function setupRoutes(options: SetupOptions): {
     jobs.set(harness, job);
     emit(job);
     // Output stays in the job view only; it never goes to the daemon log.
-    void runner(cmd, args, (raw) => {
-      const line = maskEnvSecrets(raw, options.env);
-      job.lines = [...job.lines, line].slice(-MAX_LINES);
-      if (action === "signin") {
-        const prompt = parseLoginPrompt(line);
-        if (job.url === undefined && prompt.url !== undefined) job.url = prompt.url;
-        if (job.code === undefined && prompt.code !== undefined) job.code = prompt.code;
-      }
-      emit({ ...job });
-    }).then((code) => {
+    void runner(
+      cmd,
+      args,
+      (raw) => {
+        const line = maskEnvSecrets(raw, options.env);
+        job.lines = [...job.lines, line].slice(-MAX_LINES);
+        if (action === "signin") {
+          const prompt = parseLoginPrompt(line);
+          if (job.url === undefined && prompt.url !== undefined) job.url = prompt.url;
+          if (job.code === undefined && prompt.code !== undefined) job.code = prompt.code;
+        }
+        emit({ ...job });
+      },
+      agySignin ? antigravityEnv : undefined,
+    ).then((code) => {
       job.state = code === 0 ? "ok" : "failed";
       job.exitCode = code;
-      if (provider !== undefined && code !== 0) job.manual = text;
+      if ((provider !== undefined || agySignin) && code !== 0) job.manual = job.command;
       // A new sign-in or version can change the models OpenCode lists.
       if (harness === "opencode") modelsCache = undefined;
       liveCache.delete(harness);
@@ -681,7 +737,7 @@ export function setupRoutes(options: SetupOptions): {
     if ("absent" in found) return { reason: `${found.absent}. Install ${harnessName(id)} first.` };
     const res = await exec(found.path, args, {
       cwd: options.repoDir,
-      env: options.env,
+      env: id === "antigravity" ? antigravityEnv : options.env,
       timeoutMs: OPENCODE_READ_TIMEOUT_MS,
     });
     const shown = `${id} ${args.slice(0, 2).join(" ")}`;
@@ -788,7 +844,10 @@ export function setupRoutes(options: SetupOptions): {
       // MET-1040: the aliases, then the known full ids (the documented fallback).
       return { models: claudeCodeModels(help.models), effort: live };
     }
-    const models = parseModels(read.stdout);
+    const models =
+      id === "antigravity"
+        ? parseAntigravityModels(read.stdout).map((model) => model.id)
+        : parseModels(read.stdout);
     if (models.length === 0) {
       return {
         models: [],
@@ -823,6 +882,7 @@ export function setupRoutes(options: SetupOptions): {
     if (model.trim() === "") throw new HttpError(400, "invalid_body", "Enter a model id.");
     const invalid = validateModelId(id, model);
     if (invalid !== undefined) throw new HttpError(400, "invalid_body", invalid);
+    if (!SETUP_CAPABILITIES[id].readOnly) return { result: "not_checked", reason: "no_reply" };
     const found = await locateHarness(id, {
       config: await mergedConfig(),
       env: options.env,

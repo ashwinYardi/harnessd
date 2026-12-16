@@ -38,7 +38,7 @@ harnessd is a local daemon. It drives the coding-agent CLIs you already pay for.
 
 ## What you get
 - **A team with roles.** A coordinator, Backend, Frontend, QA and a reviewer. Each has its own harness, model, skills and instructions. An agent is a config, so one agent may run any number of runs at once. Builder parts are assigned by role and level.
-- **Three harnesses.** Claude Code, Codex and OpenCode. Mix them per teammate.
+- **Four harnesses.** Claude Code, Codex, OpenCode and Google Antigravity. Mix them per teammate.
 - **One config, in layers.** Global, Project and repo files merge. `harnessd sync` writes each harness's native files.
 - **Grilled issues.** The coordinator checks each issue against your spec before any code.
 - **Isolation.** Each part runs in its own git worktree, branch and PR.

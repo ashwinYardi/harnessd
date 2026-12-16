@@ -1518,3 +1518,19 @@ test("while the Linear gate is closed the linear checks warn and make no call (D
     resetSharedLinearLimitGates();
   }
 });
+
+test("Doctor checks agy installation and account status without starting a model", async () => {
+  const w = await world();
+  w.bins.add("/bin/agy");
+  w.replies.set("/bin/agy --version", ok("1.5.32"));
+  w.replies.set("/bin/agy login --status", ok("opaque account output"));
+  const checks = await runStatus({ ...w.options, harnessesOnly: ["antigravity"] });
+  for (const id of ["cli", "auth", "version", "worktree_write"]) {
+    assert.equal(byId(checks, `harness.antigravity.${id}`).state, "ok", id);
+  }
+  assert.equal(byId(checks, "harness.antigravity.auth").detail, "signed in");
+  assert.deepEqual(
+    w.calls.filter((c) => c.startsWith("/bin/agy")),
+    ["/bin/agy --version", "/bin/agy login --status"],
+  );
+});

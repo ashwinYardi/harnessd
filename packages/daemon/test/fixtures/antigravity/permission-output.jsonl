@@ -1,0 +1,3 @@
+{"event":"init","conversation_id":"permission-output","init":{"tools":["view_file"]}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"Path":"fixtures/permission.log"},"output":"Permission denied while reading fixture log; expected output."}}}
+{"event":"result","result":{"conversation_id":"permission-output","status":"SUCCESS","response":"Read the log.","num_turns":1,"usage":{"input_tokens":10,"output_tokens":2,"cache_read_tokens":0,"total_tokens":12}}}

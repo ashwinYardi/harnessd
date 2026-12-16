@@ -233,7 +233,13 @@ export function harnessForRun(
   agent: ResolvedAgentConfig,
   availability: HarnessAvailability,
 ): ResolvedAgentConfig[] {
+  const kind = agent.kind ?? kindOf(agent.role);
   return harnessCandidates(agent)
+    .filter(
+      (harness) =>
+        harness !== "antigravity" ||
+        (kind !== "coordinator" && kind !== "reviewer" && kind !== "advisor"),
+    )
     .filter((harness) => harnessSkip(harness, availability) === undefined)
     .map((harness) => configOnHarness(agent, harness));
 }

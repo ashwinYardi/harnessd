@@ -1,3 +1,4 @@
+export { AGY_CAPABILITIES, createAntigravityAdapter } from "./adapters/antigravity.ts";
 export {
   type ClaudeCodeOptions,
   claudeArgs,

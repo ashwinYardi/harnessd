@@ -4,7 +4,7 @@ This file records harness parity (MET-335). Each tool, command and mode of a har
 work through harnessd as it works when you use the harness directly. If it does not, this
 file records it as a gap or as n/a, with the reason.
 
-There is one table per harness: Claude Code, Codex and OpenCode.
+There is one table per harness: Claude Code, Codex, OpenCode and Antigravity.
 
 ## How to read the tables
 
@@ -182,3 +182,27 @@ The chat uses `harnessd ctl` for team and issue changes (D-074). Proofs, in
 The chat's harnessd command is a shim that runs first on PATH. Proof:
 `daemon/src/coordinator/chat.test.ts`: "a ${harness} chat runs in the owner's checkout with the
 ctl shim first on PATH (D-077)".
+
+## Antigravity
+
+Install `agy` and sign in from **Settings → Harnesses → Antigravity**. Sign-in and runs
+share the CLI home under the harnessd data directory. Google account sign-in uses the
+owner's plan through the CLI. To use Gemini API billing, set `GEMINI_API_KEY` in the daemon
+environment. Select Antigravity for a builder, QA teammate, or a coordinator chat, or put it
+in a teammate's explicit fallback chain. The version check warns below 1.5.32.
+
+| Capability | Loop runs | Chat | Status | Proof or gap |
+|---|---|---|---|---|
+| Headless transport and tools | One process per task | One stdin stream per live thread | works | `daemon/src/adapters/antigravity.test.ts`; full toolset with CLI approval bypass. |
+| Configuration isolation | Dedicated CLI home | Same home and flags | works | The daemon supplies HOME and XDG directories, and the CLI manages its own sign-in and conversation state there. |
+| Read-only enforcement | Skipped for coordinator decisions and reviews | Full toolset | gap | Plan mode supplies planning instructions and still exposes write and shell tools. Direct read-only requests fail before spawn. |
+| Explicit conversation resume | `--conversation <id>` | Same flag after reap or restart | works | Resume argv test and stdin session test; cold starts omit the flag. |
+| Steering and interrupt | n/a | Queue messages during each turn, kill process to stop | gap | The supported stdin protocol accepts user prompts and has no steer or interrupt message. |
+| Usage limits | NDJSON and stderr; account quota read via `agy usage --json` | Same event mapping | works | Fake limit fixture and loop fallback test. API-key quota detection is run-based. |
+| Turn and tool-output caps | Daemon turn cap and clipped tool events | Clipped tool events | gap | The documented CLI flags provide no model-side cap on tool output. |
+| Project rules | Root and scoped `AGENTS.md`, `GEMINI.md`, `.agents/rules/` | yes | works | [Google's Antigravity CLI rules discovery](https://antigravity.google/docs/rules/). |
+| Project skills | `.agents/skills/` | yes | works | [Google's skill discovery](https://antigravity.google/docs/skills/). Claude-specific `.claude/skills/` is a gap. |
+| Project MCP | Native `.agents/mcp_config.json` | yes | gap | [Google's customization discovery](https://antigravity.google/docs/customization-discovery/). harnessd's generated `.mcp.json` and OpenCode/Codex MCP config need a separate sync writer. |
+
+See [D-108](decisions/D-108-antigravity-adapter.md) for the terms, tested CLI behavior,
+and the outstanding parity gaps.

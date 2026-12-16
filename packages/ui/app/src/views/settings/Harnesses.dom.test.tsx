@@ -104,6 +104,7 @@ function defaults(): Record<string, HarnessLimits | "fail"> {
       hold: { until: HOLD_UNTIL },
     },
     opencode: { source: false },
+    antigravity: { source: false },
   };
 }
 
@@ -153,6 +154,7 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
         missingChecks.includes("opencode")
           ? missingCard("opencode", "OpenCode")
           : card("opencode", "OpenCode"),
+        card("antigravity", "Antigravity"),
       ],
     });
   }
@@ -213,6 +215,15 @@ beforeEach(() => {
         fact("models", "ok", "3 models"),
         fact("effort", "ok", "no effort levels"),
         fact("limits", "warn", `probe hit the limit, held until ${HOLD_UNTIL}`),
+      ],
+    },
+    antigravity: {
+      facts: [
+        fact("cli", "ok", "agy 1.5.32"),
+        fact("auth", "ok", "signed in"),
+        fact("models", "ok", "2 models"),
+        fact("effort", "ok", "6 effort levels"),
+        fact("limits", "ok", "room: 12% used"),
       ],
     },
   };
@@ -359,7 +370,7 @@ test("a failed read says so and how to retry; a harness with no source says runs
 
 test("opening the page reads each limit once with a skeleton; Recheck reads them again", async () => {
   await render();
-  expect(limitReads.sort()).toEqual(["claude-code", "codex", "opencode"]);
+  expect(limitReads.sort()).toEqual(["antigravity", "claude-code", "codex", "opencode"]);
   limits.codex = {
     source: true,
     read: { windows: [{ usedPercent: 4, windowMinutes: 300, resetsAt: CODEX_RESET }] },
@@ -592,16 +603,16 @@ test("Recheck all rechecks every card in place and is disabled while one runs", 
     recheckAllButton().click();
   });
   await settle();
-  expect(recheckCalls.sort()).toEqual(["claude-code", "codex", "opencode"]);
+  expect(recheckCalls.sort()).toEqual(["antigravity", "claude-code", "codex", "opencode"]);
   expect(recheckAllButton().disabled).toBe(true);
   // Each card shows its own progress at once.
-  for (const id of ["claude-code", "codex", "opencode"]) {
+  for (const id of ["antigravity", "claude-code", "codex", "opencode"]) {
     expect(cardOf(id).querySelector('[data-slot="recheck"]')).not.toBeNull();
   }
   release();
   await settle();
   expect(recheckAllButton().disabled).toBe(false);
-  expect(factRows(container as HTMLElement)).toHaveLength(15);
+  expect(factRows(container as HTMLElement)).toHaveLength(20);
   // The page-level reload ran behind it, so every limit was read again.
   expect(limitReads.filter((id) => id === "codex")).toHaveLength(2);
 });

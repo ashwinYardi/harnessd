@@ -96,14 +96,14 @@ test("a source that throws is a failed read, and a harness with no source reads 
   assert.deepEqual(await reader.read("opencode"), { reason: "this harness has no limit read" });
 });
 
-test("the real sources: Codex and Claude Code have a read, OpenCode has none (D-078)", async () => {
+test("the real sources include the Antigravity account quota read (D-078)", async () => {
   const sources = harnessLimitSources({
     env: { PATH: "/nowhere" },
     cwd: "/tmp",
     config: async () => undefined,
     isExecutable: async () => false,
   });
-  assert.deepEqual(Object.keys(sources).sort(), ["claude-code", "codex"]);
+  assert.deepEqual(Object.keys(sources).sort(), ["antigravity", "claude-code", "codex"]);
   // A CLI that is not found is a failed read with the lookup's reason.
   assert.deepEqual(await sources.codex?.(5_000), { reason: "codex is not on PATH" });
 });
@@ -185,4 +185,49 @@ test("last gives the finished read and its time without starting another (MET-39
   assert.equal(reader.last("codex")?.at, 0, "the time is when the read finished");
   assert.equal(reader.last("opencode"), undefined);
   assert.equal(calls, 1, "asking for the last read starts no process");
+});
+
+test("Antigravity account quota uses named fields from agy usage without a model turn", async () => {
+  const env = { HARNESSD_AGY_BIN: "/opt/agy" };
+  const sources = harnessLimitSources({
+    env,
+    cwd: "/repo",
+    globalDir: "/daemon",
+    config: async () => undefined,
+    isExecutable: async () => true,
+    exec: async (bin, args, options) => {
+      assert.equal(bin, "/opt/agy");
+      assert.deepEqual(args, ["usage", "--json"]);
+      assert.equal(options?.env?.HOME, "/daemon/antigravity-home");
+      return {
+        code: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Model group",
+                  buckets: [{ remaining_fraction: 0, reset_time: RESET_A, window: "5h" }],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    },
+  });
+  const read = await sources.antigravity?.(5_000);
+  assert.ok(read);
+  assert.deepEqual(classifyLimit(read), { kind: "reached", until: RESET_A });
+  assert.equal(
+    harnessLimitSources({
+      env: { GEMINI_API_KEY: "test-fixture" },
+      cwd: "/repo",
+      config: async () => undefined,
+    }).antigravity,
+    undefined,
+  );
 });
