@@ -435,6 +435,13 @@ async function capturePass(
                   .first()
                   .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
               }
+              // A second step, such as the undo dialog's confirm (MET-1081).
+              if (capture.clickNext !== undefined) {
+                await page
+                  .locator(capture.clickNext)
+                  .first()
+                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              }
               await page
                 .locator(capture.ready)
                 .first()
@@ -768,7 +775,7 @@ async function main(): Promise<void> {
 
     // MET-1069: the fault passes for Logs' and Settings' loading and error, then the setup flow.
     step = "fault and setup demo servers";
-    for (const pass of [...helpers.FAULT_PASSES, helpers.SETUP_PASS]) {
+    for (const pass of [...helpers.FAULT_PASSES, helpers.SETUP_PASS, helpers.WORKFLOW_PASS]) {
       await capturePass(
         root,
         browserPath.executable,
@@ -798,6 +805,9 @@ async function main(): Promise<void> {
     );
     console.log(
       `  and ${helpers.SETUP_PASS.captures.length * helpers.SCREENSHOT_THEMES.length * 2} setup flow PNGs to docs/screenshots/app/`,
+    );
+    console.log(
+      `  and ${helpers.WORKFLOW_PASS.captures.length * helpers.SCREENSHOT_THEMES.length * 2} Workflow PNGs to docs/screenshots/app/`,
     );
   } catch (error) {
     fail(step, error instanceof Error ? error.message : String(error));

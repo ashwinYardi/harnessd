@@ -8,6 +8,8 @@ export const VIEWS = [
   { id: "coordinator", label: "Coordinator", path: "/coordinator", go: "c" },
   { id: "board", label: "Board", path: "/board", go: "b" },
   { id: "team", label: "Team", path: "/team", go: "t" },
+  // The workflow's stages, history and undo (MET-1081, D-103).
+  { id: "workflow", label: "Workflow", path: "/workflow", go: "w" },
   { id: "docs", label: "Docs", path: "/docs", go: "d" },
   { id: "logs", label: "Logs", path: "/logs", go: "l" },
   { id: "settings", label: "Settings", path: "/settings", go: "," },

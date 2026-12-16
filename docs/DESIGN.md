@@ -36,7 +36,7 @@ A left sidebar, a main pane, and an optional detail pane on the right.
   including on the current row. The current row is the raised fill plus a 2 px lamp bar on
   its left edge, with at least 3:1 contrast against the rail and the raised fill in both
   themes. Then the views: **Coordinator, Board,
-  Team, Logs, Settings** — read from the one routes table, as are the command palette and the
+  Team, Workflow, Docs, Logs, Settings** — read from the one routes table, as are the command palette and the
   `G` chord. The footer holds the loop state and the one pause control, with the two stream
   facts under it. The rail shares the ground (D-082): the ground's hue and chroma, one step
   darker, with a `--line` edge, `--fg` text and `--hover` on hover. It has no blue; the
@@ -364,7 +364,17 @@ same Move to menu), **Open in Linear**, and a **Comment** box that posts to Line
   </picture>
 </p>
 
-One card per teammate, in the agents snapshot's order. Each teammate is a character
+One card per teammate, grouped by role (MET-1081): one group per role that has a teammate, in
+the order of `GET /api/roles` (the presets first, then the custom roles by name). Each group's
+heading names the role, its kind in words when it differs (`docs · builder`) and its agent
+count. The coordinator keeps its own group. Inside a group the agents snapshot's order holds.
+The groups stack in one list for the pin rule, so the card under the pointer or focus keeps its
+place, and an agent that changes role moves to its new group only when the pin clears. While a
+card is pinned, each group keeps its column span (new cards wrap inside it), and a group that
+gains its first agent above the pinned card waits for the release. Next to
+the role chip, one plain word shows the agent's level, Junior or Senior, in the meta ink; a
+missing level reads Senior (D-090, D-101). With no teammates, the empty state lists the roles
+there are to staff. Each teammate is a character
 (personas.md): the avatar is an original Open Peeps portrait drawn from a hash of the name,
 sitting on the role gel disc, so the state colours stay theirs. The state lives on the
 avatar too, per the state treatments table above — the turning green ring while working, the
@@ -385,6 +395,43 @@ The slot keeps its height, so the grid never jumps. The foot holds the pickers w
 harness's full name; on a phone the model menu wraps to its own row rather than truncate.
 A state change from the stream moves the character: the ring enters from 85 percent (260 ms)
 or leaves to it (180 ms), and the face and the cue lamp crossfade (180 ms). Lamps never pulse.
+
+
+### Workflow
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/workflow-dark.png">
+    <img src="screenshots/app/workflow-light.png" alt="The Workflow view: the current version's header with its time, author and owner-confirmed mark, the seven stages on a ruled track with their kind, role, when, pass, rounds and on-fail, and the version history newest first." width="720">
+  </picture>
+</p>
+
+The workflow the loop runs (D-101, D-103, MET-1081), read-only except for undo. The header
+names the current version, its time and author, and an Owner confirmed mark (a shield and
+the words) when the owner confirmed a weakening. Version 1 reads Built-in default. The stage
+list follows the Studio running order: one station per stage on a hairline track, in the
+fixed order. Each row shows the stage, its kind and role (the preset role of its kind when the
+stage names none), and four facts: when (Always, or By part scope, D-084), pass, rounds (when
+set) and on fail. A removed review or QA stage keeps its slot as one muted Not in this version
+row, so the order reads the same across versions. One line says that parents in progress keep
+the version they started on.
+
+The history lists every version newest first, with its time, author, basedOn and changed stage
+ids; an undo entry reads Undo: restores version N, and the current version carries a Current
+mark. A click, Enter or Space expands an entry's stages (the card expand motion); Up, Down,
+Home and End move between entries. From 1280 px the history sits beside the stages; below it
+goes under them, in one column.
+
+Undo is the one write. `U`, the Undo button (a 44 px target) or the palette's Undo workflow
+change open one dialog. It names the version it makes and the stages it changes back; Enter
+confirms and Esc cancels. The undo names the version the owner saw when the dialog opened, also
+for the owner confirm, so a change saved meanwhile gets `409 stale_workflow`, not a silent undo. At version 1 the button and the command are off, with the line
+Nothing to undo; a `409 nothing_to_undo` says the same. A `409 weakens_gate` lists the weakened
+stages and offers a separate Confirm as owner, which sends the undo again with
+`ownerConfirmed: true`; Enter never confirms a weakening. A `409 stale_workflow` reads again and
+says which version shows. A network or 5xx error shows the view's error state, and its Retry
+reads the workflow again; it never sends the undo again. The view reads on open, on a Project
+switch, after an undo and on window focus; no stream event carries a workflow change.
 
 ### Logs
 

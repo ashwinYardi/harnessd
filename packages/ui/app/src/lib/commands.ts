@@ -334,3 +334,19 @@ export function threadCommands(
     ),
   ];
 }
+
+/**
+ * The Workflow view's undo in the palette (MET-1081): the same dialog as the Undo button and
+ * the U key. Off at version 1, where there is nothing to undo.
+ */
+export function undoWorkflowCommand(run: () => void, disabled: boolean): ViewCommand {
+  return {
+    id: "undo-workflow",
+    title: "Undo workflow change",
+    group: "Workflow",
+    keywords: ["workflow", "undo", "revert", "version", "stages"],
+    shortcut: "U",
+    disabled,
+    run,
+  };
+}

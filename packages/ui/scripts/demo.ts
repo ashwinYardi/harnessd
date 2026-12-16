@@ -93,7 +93,13 @@ import type {
   StudioLane,
   StudioSnapshot,
 } from "@harnessd/shared";
-import { SETUP_HARNESSES } from "@harnessd/shared";
+import {
+  changedStages,
+  DEFAULT_WORKFLOW,
+  SETUP_HARNESSES,
+  type WorkflowStage,
+  weakenedStages,
+} from "@harnessd/shared";
 import { isProjectRoute } from "../app/src/lib/projects.ts";
 import { admitDemoMessage } from "./demo-chat.ts";
 
@@ -578,6 +584,8 @@ const config = mergeLayers([
         character: DEMO_CHARACTERS.docs,
         // A custom Project role of kind builder (D-101), defined in [roles.docs] below.
         role: "docs",
+        // The one junior teammate (D-101, MET-1081): the Team card shows the level word.
+        level: "junior",
         harness: "claude-code",
         // A step that is not installed (see `chainContext`) and one that is.
         fallbacks: [
@@ -887,6 +895,155 @@ for (const [rel, text] of Object.entries(DOCS_FIXTURE)) {
   await writeFile(join(docsBase, rel), text);
 }
 /** The three Docs routes over the fixture, for the demo's first Project and the old form. */
+// --- MET-1081: the workflow routes (D-103) -----------------------------------------------
+/** One stored workflow version, as GET workflow/history lists it without its changed ids. */
+interface DemoWorkflowVersion {
+  version: number;
+  at: string;
+  by: string;
+  basedOn: number;
+  ownerConfirmed?: boolean;
+  stages: WorkflowStage[];
+}
+
+const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+const withStages = (edit: (s: WorkflowStage) => WorkflowStage | undefined): WorkflowStage[] =>
+  DEFAULT_WORKFLOW.flatMap((s) => {
+    const next = edit({ ...s });
+    return next === undefined ? [] : [next];
+  });
+
+/**
+ * The demo's history: the built-in default, review on for every part, an owner-confirmed
+ * weakening that drops QA, then QA back with the docs role on build. Undoing version 4
+ * restores version 3, which drops QA again, so the owner confirm shows.
+ */
+function demoWorkflowHistory(): DemoWorkflowVersion[] {
+  const reviewAlways = (s: WorkflowStage) =>
+    s.id === "review" ? { ...s, when: "always" as const } : s;
+  return [
+    {
+      version: 1,
+      at: new Date(0).toISOString(),
+      by: "harnessd",
+      basedOn: 0,
+      stages: [...DEFAULT_WORKFLOW],
+    },
+    {
+      version: 2,
+      at: hoursAgo(50),
+      by: "coordinator",
+      basedOn: 1,
+      stages: withStages(reviewAlways),
+    },
+    {
+      version: 3,
+      at: hoursAgo(26),
+      by: "coordinator",
+      basedOn: 2,
+      ownerConfirmed: true,
+      stages: withStages((s) => (s.id === "qa" ? undefined : reviewAlways(s))),
+    },
+    {
+      version: 4,
+      at: hoursAgo(3),
+      by: "coordinator",
+      basedOn: 3,
+      stages: withStages((s) =>
+        s.id === "build"
+          ? { ...s, role: "docs", maxRounds: 3 }
+          : s.id === "qa"
+            ? { ...s, when: "always" as const }
+            : reviewAlways(s),
+      ),
+    },
+  ];
+}
+
+/**
+ * GET workflow, GET workflow/history and POST workflow/undo over an in-memory store, with
+ * the daemon's undo rules and 409 answers (D-103). `state` makes the reads hang or fail.
+ */
+function demoWorkflowRoutes(
+  start: DemoWorkflowVersion[] = demoWorkflowHistory(),
+  state: "ready" | "loading" | "error" = "ready",
+): Route[] {
+  const versions = start.map((v) => ({ ...v, stages: [...v.stages] }));
+  let current = versions.at(-1)?.version ?? 1;
+  const at = (n: number) => versions.find((v) => v.version === n);
+  const now = () => at(current) ?? versions[0];
+  const read = <T>(answer: () => T): Promise<T> | T => {
+    if (state === "loading") return new Promise<never>(() => undefined);
+    if (state === "error")
+      throw new HttpError(503, "workflow_down", "the workflow store could not be read");
+    return answer();
+  };
+  return [
+    { method: "GET", path: "/api/workflow", handler: () => read(() => now()) },
+    {
+      method: "GET",
+      path: "/api/workflow/history",
+      handler: () =>
+        read(() => ({
+          current,
+          versions: versions.map((v, i) => {
+            const changed = i === 0 ? [] : changedStages(versions[i - 1]?.stages ?? [], v.stages);
+            return { ...v, changedStages: changed, changed: [...changed] };
+          }),
+        })),
+    },
+    {
+      method: "POST",
+      path: "/api/workflow/undo",
+      handler: async ({ body }) => {
+        await sleep(300);
+        const { revision, ownerConfirmed } = (body ?? {}) as {
+          revision?: number;
+          ownerConfirmed?: boolean;
+        };
+        if (revision !== current) {
+          return new JsonResult(409, {
+            error: "stale_workflow",
+            message: `The workflow is at version ${current}, not ${revision}. Reload and edit again.`,
+            current,
+          });
+        }
+        const head = now();
+        const target = head === undefined || head.version === 1 ? undefined : at(head.basedOn);
+        if (head === undefined || target === undefined) {
+          return new JsonResult(409, {
+            error: "nothing_to_undo",
+            message: "There is no earlier workflow version to undo.",
+          });
+        }
+        const weak = weakenedStages(head.stages, target.stages);
+        if (weak.length > 0 && ownerConfirmed !== true) {
+          return new JsonResult(409, {
+            error: "weakens_gate",
+            message: `This undo weakens the workflow (${weak.join(", ")}). Confirm it with the owner first.`,
+            stages: weak,
+          });
+        }
+        const record: DemoWorkflowVersion = {
+          version: head.version + 1,
+          at: new Date().toISOString(),
+          by: "owner",
+          basedOn: target.basedOn,
+          ...(ownerConfirmed === true ? { ownerConfirmed: true } : {}),
+          stages: [...target.stages],
+        };
+        versions.push(record);
+        current = record.version;
+        const changed = changedStages(head.stages, target.stages);
+        return { ...record, changedStages: changed, changed: [...changed] };
+      },
+    },
+  ];
+}
+
+/** Version 1 only: the built-in default, a history of one, nothing to undo. */
+const builtInWorkflow = (): Route[] => demoWorkflowRoutes(demoWorkflowHistory().slice(0, 1));
+
 const demoDocsRoutes: Route[] = docsRoutes(
   docsReader({
     roots: () =>
@@ -942,6 +1099,7 @@ kind = "builder"
 [agents.docs]
 character = "${DEMO_CHARACTERS.docs}"
 role = "docs"
+level = "junior"
 harness = "claude-code"
 fallbacks = [{ harness = "cursor", model = "" }, { harness = "opencode", model = "deepseek/deepseek-chat" }]
 `,
@@ -2513,6 +2671,8 @@ const loopApi: Route[] = [
   ...issueWrites,
   ...chatRoutes,
   ...demoDocsRoutes,
+  // MET-1081: four versions with an owner-confirmed weakening, so the undo confirm shows.
+  ...demoWorkflowRoutes(),
   // MET-1038: the demo cannot open a native dialog, so Choose folder fills a fixed path.
   { method: "GET", path: "/api/system/folder-dialog", handler: () => ({ supported: true }) },
   {
@@ -2831,6 +2991,7 @@ function setupProject(failStudio = false): DemoProject {
   });
   const own: Route[] = [
     ...projectUi.routes,
+    ...builtInWorkflow(),
     { method: "GET", path: "/api/loop", handler: () => loopState },
     // Its own named threads, with its own Main (review R10).
     ...projectThreadRoutes(
@@ -3030,6 +3191,7 @@ function liveProject(name: string): DemoProject {
     routes: [
       ...projectUi.routes,
       ...emptyCoordinatorRoutes(name, projectBus),
+      ...builtInWorkflow(),
       {
         method: "GET",
         path: "/api/loop",
@@ -3095,6 +3257,7 @@ function waitingProject(name: string): DemoProject {
     routes: [
       ...projectUi.routes,
       ...emptyCoordinatorRoutes(name, projectBus),
+      ...builtInWorkflow(),
       {
         method: "GET",
         path: "/api/loop",
@@ -3423,6 +3586,14 @@ function stateProject(state: ViewState, pane = false): DemoProject {
       ...(pane ? [] : stateCoordinatorRoutes(name, state, projectBus)),
       ...projectUi.routes,
       ...emptyCoordinatorRoutes(name, projectBus),
+      // MET-1081: the Workflow reads follow the state: they hang, fail, or show version 1.
+      ...(pane
+        ? []
+        : state === "loading" || state === "error"
+          ? demoWorkflowRoutes(demoWorkflowHistory(), state)
+          : state === "empty"
+            ? builtInWorkflow()
+            : demoWorkflowRoutes()),
       // The team rows and roles the Team's menus read: the same scratch config as harnessd.
       ...loopApi.filter((r) => r.method === "GET" && ["/api/team", "/api/roles"].includes(r.path)),
       { method: "GET", path: "/api/loop", handler: () => loopState },
@@ -3500,6 +3671,7 @@ function runtimeProject(
   projectBus.publish({ type: "agents", data: idleAgents });
   const own: Route[] = [
     ...projectUi.routes,
+    ...builtInWorkflow(),
     { method: "GET", path: "/api/loop", handler: () => loopState() },
     {
       method: "GET",

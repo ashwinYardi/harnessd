@@ -144,6 +144,11 @@ Change the team through the app, the chat or `ctl`, not by hand in `config.toml`
 | Concurrency | The limits above |
 | Pause | `harnessd pause`, or the button in the app |
 
+The Workflow view (`G` then `W`) shows the stages the loop runs now, their version and the
+history of changes. The coordinator changes stages from chat or `harnessd ctl`. The view has
+one write: `U` undoes the last change. An undo that weakens a review, QA or merge gate needs
+the owner's own confirm.
+
 ## Read the Project's docs
 
 The Docs view (G then D) shows the Project's markdown as a tree. Each repo is one root, and the Project vault is the last root.

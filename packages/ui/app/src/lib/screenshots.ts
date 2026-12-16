@@ -91,11 +91,13 @@ export function viewReady(view: string): {
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
             ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
-            : view === "docs"
-              ? 'main [data-slot="docs-tree"] [role="treeitem"]'
-              : view === DOCS_READER_VIEW
-                ? 'main [data-slot="docs-reader"] .md-doc'
-                : undefined,
+            : view === "workflow"
+              ? "main [data-stage-row] ~ [data-stage-row]"
+              : view === "docs"
+                ? 'main [data-slot="docs-tree"] [role="treeitem"]'
+                : view === DOCS_READER_VIEW
+                  ? 'main [data-slot="docs-reader"] .md-doc'
+                  : undefined,
   };
 }
 
@@ -299,7 +301,24 @@ const DOCS_READY: Partial<Record<ViewState, string>> = {
   error: 'main [data-slot="docs-tree"] [data-slot="read-fault"]',
 };
 
+/**
+ * The Workflow states (MET-1081): the read's skeleton, the read fault, and version 1 as
+ * the empty state: the built-in default, a history of one and undo off. The workflow has
+ * no needs you, blocked or limited state: it is Project data, not a run.
+ */
+const WORKFLOW_READY: Partial<Record<ViewState, string>> = {
+  loading: 'main [data-slot="skeleton"]',
+  empty: 'main [data-history-entry="1"][data-current]',
+  error: 'main [data-slot="read-fault"]',
+};
+
 STATE_CAPTURES.push(
+  ...VIEW_STATES.flatMap((state) => {
+    const ready = WORKFLOW_READY[state];
+    return ready === undefined
+      ? []
+      : [{ name: `workflow-${state}`, hash: `/p/state-${state}/workflow`, ready }];
+  }),
   ...VIEW_STATES.flatMap((state) => {
     const ready = LOGS_READY[state];
     return ready === undefined
@@ -324,6 +343,8 @@ export interface PassCapture {
   ready: string;
   /** A button to click first, such as a harness's Sign in. */
   click?: string;
+  /** A second button to click once the first one's result shows, such as a dialog's confirm. */
+  clickNext?: string;
   /** Opens the Add Project dialog and picks a folder through the daemon's dialog route. */
   addProject?: boolean;
   /** An element to scroll into view before the shot. */
@@ -414,6 +435,37 @@ export const SETUP_PASS: DemoPass = {
       hash: "/p/docs-site/settings/connections",
       ready: 'main [data-slot="linear-mapping"]',
       scroll: 'main [data-slot="linear-mapping"]',
+    },
+  ],
+};
+
+/**
+ * The Workflow captures (MET-1081): an open history entry, the undo confirm dialog, and the
+ * owner confirm a weakening needs. The demo's undo of version 4 restores version 3, which
+ * drops QA, so its answer is weakens_gate.
+ */
+export const WORKFLOW_PASS: DemoPass = {
+  args: [],
+  folder: "app",
+  captures: [
+    {
+      name: "workflow-history",
+      hash: "/workflow",
+      click: 'main [data-history-entry="3"] button[aria-expanded]',
+      ready: 'main [data-history-entry="3"] [data-slot="card-expand"][data-state="open"]',
+    },
+    {
+      name: "workflow-undo",
+      hash: "/workflow",
+      click: 'main [data-slot="workflow-undo"]',
+      ready: '[role="dialog"] [data-slot="workflow-undo-stages"]',
+    },
+    {
+      name: "workflow-owner-confirm",
+      hash: "/workflow",
+      click: 'main [data-slot="workflow-undo"]',
+      clickNext: '[role="dialog"] [data-slot="workflow-undo-confirm"]',
+      ready: '[role="dialog"] [data-slot="workflow-weakened"]',
     },
   ],
 };

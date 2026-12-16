@@ -52,7 +52,8 @@ export function usePin<T, G extends Group<T>>(
     [],
   );
 
-  return { shown, rowProps };
+  // The pinned keys, so a view can hold its own layout too, such as Team's group spans.
+  return { shown, rowProps, pinned };
 }
 
 export type RowProps = ReturnType<typeof usePin>["rowProps"];

@@ -20,12 +20,13 @@ import type {
   HarnessId,
   HarnessLimit,
   LogLine,
+  Role,
   RunView,
   StudioMerge,
   TeamAgent,
 } from "@harnessd/shared";
 import { CheckIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api.ts";
 import {
   AgentAvatar,
@@ -53,13 +54,14 @@ import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
 import { useNow } from "../lib/now.ts";
 import { selectedProject } from "../lib/projects.ts";
-import { isCoordinator } from "../lib/roles.ts";
+import { agentKind, isCoordinator, roleOrder } from "../lib/roles.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { ROUTES } from "../routes.tsx";
 import {
   readHarnesses,
   readHarnessModels,
+  readRoles,
   readTeam,
   saveTeam,
   type TeamLayer,
@@ -69,11 +71,139 @@ import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
 import { ErrorState, ReadFault, StateNote, ViewToolbar } from "./common.tsx";
 import { LayerPick, MemberSheet } from "./MemberSheet.tsx";
 
+const PIN_STACKED = { stacked: true } as const;
+
 /** The card grid: one column on a phone, two on a tablet, three from 1280 px (the comp).
  *  Each card spans three rows on a subgrid, so head, run and foot line up across a row. */
 const GRID = "grid grid-cols-1 gap-4 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3";
 
+/**
+ * The role groups flow in the card grid (MET-1081): each group spans as many columns as it
+ * has cards, up to the row, so small groups sit side by side and one screen holds the team.
+ * Below 640 px every group is one column of full-width cards.
+ */
+const GROUP_SPAN = {
+  1: "col-span-1",
+  2: "col-span-1 sm:col-span-2",
+  3: "col-span-1 sm:col-span-2 xl:col-span-3",
+} as const;
+
+/**
+ * A group's rows in the shared grid: its heading, then three per row of cards (head, run,
+ * foot). The group is a row subgrid too, so the cards of groups side by side line up their
+ * head, run and foot rows (the comp). One value per column count: 1, 2 and 3 columns.
+ */
+function groupRows(count: number, span: GroupSpan): CSSProperties {
+  const rows = (cols: number) => 1 + 3 * Math.ceil(count / Math.min(span, cols));
+  return {
+    "--group-rows-1": rows(1),
+    "--group-rows-2": rows(2),
+    "--group-rows-3": rows(3),
+  } as CSSProperties;
+}
+
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** How many grid columns a role group spans at most: one per card, up to the row of three. */
+type GroupSpan = 1 | 2 | 3;
+const spanOf = (count: number): GroupSpan => Math.min(Math.max(count, 1), 3) as GroupSpan;
+
+/** The groups' layout on screen: their order and each one's span. */
+export interface GroupLayout {
+  order: readonly string[];
+  span: ReadonlyMap<string, GroupSpan>;
+}
+
+export const layoutOf = (groups: readonly { id: string; span: GroupSpan }[]): GroupLayout => ({
+  order: groups.map((g) => g.id),
+  span: new Map(groups.map((g) => [g.id, g.span])),
+});
+
+/**
+ * The role groups to draw (MET-1081, review R2 and R3). With no card pinned, every group
+ * with an agent, at the span its cards need. While a card is pinned, the layout from before
+ * the pin holds, so nothing moves the pinned card: a group that was not on screen and sorts
+ * before the pinned card's group waits until release, and each group keeps its span (new
+ * cards wrap inside it, after the pinned card). On release the true layout returns.
+ */
+export function heldGroups<G extends { id: string; rows: readonly AgentView[] }>(
+  shown: readonly G[],
+  pinned: readonly string[],
+  before: GroupLayout | undefined,
+): Array<G & { span: GroupSpan }> {
+  const live = shown.filter((g) => g.rows.length > 0);
+  const at =
+    before === undefined || pinned.length === 0
+      ? -1
+      : Math.max(...pinned.map((k) => live.findIndex((g) => g.rows.some((r) => r.name === k))));
+  if (before === undefined || at < 0)
+    return live.map((g) => ({ ...g, span: spanOf(g.rows.length) }));
+  return live
+    .filter((g, i) => i >= at || before.order.includes(g.id))
+    .map((g) => ({ ...g, span: before.span.get(g.id) ?? spanOf(g.rows.length) }));
+}
+
+/** One role's cards (MET-1081): a group per role that has an agent. */
+interface RoleGroup {
+  id: string;
+  rows: AgentView[];
+}
+
+/**
+ * The agents grouped by role, in GET /api/roles order: the presets first, then the custom
+ * roles by name (D-101). A role the list does not name follows, by name. A role with no
+ * agent gets no group. Inside a group the snapshot's order holds.
+ */
+export function roleGroups(
+  agents: readonly AgentView[],
+  roles: readonly Pick<Role, "name" | "kind">[] | undefined,
+): RoleGroup[] {
+  const order = roleOrder(roles);
+  const byRole = new Map<string, AgentView[]>();
+  for (const agent of agents) {
+    const rows = byRole.get(agent.role);
+    if (rows) rows.push(agent);
+    else byRole.set(agent.role, [agent]);
+  }
+  const rank = (role: string) => {
+    const at = order.indexOf(role);
+    return at === -1 ? order.length : at;
+  };
+  return [...byRole.keys()]
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map((id) => ({ id, rows: byRole.get(id) ?? [] }));
+}
+
+/** The level word on a card (D-101): one plain word; a missing level is senior. */
+const levelWord = (level: string | undefined) => (level === "junior" ? "Junior" : "Senior");
+
+/** A role group's heading: the role, its kind in words when it differs, and the count. */
+function RoleGroupHead({
+  role,
+  kind,
+  count,
+}: {
+  role: string;
+  kind: string | undefined;
+  count: number;
+}) {
+  return (
+    <h2
+      className="col-span-full flex min-w-0 items-baseline gap-x-2 self-end pt-2"
+      data-slot="role-group-head"
+      id={`role-group-${role}`}
+    >
+      {/* The spaces between the spans keep the words apart for a reader; the gap draws them. */}
+      <span className="min-w-0 truncate font-semibold text-base">{role}</span>{" "}
+      {kind !== undefined && kind !== role && (
+        <span className="shrink-0 text-meta text-muted-foreground">{`· ${kind}`}</span>
+      )}{" "}
+      <span className="ml-auto shrink-0 text-meta text-muted-foreground tabular-nums">
+        {count} {count === 1 ? "agent" : "agents"}
+      </span>
+    </h2>
+  );
+}
 
 /** One card's save, as the route's answer or error reported it. */
 type CardSave =
@@ -583,6 +713,21 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
     void loadTeam();
   }, [loadTeam]);
 
+  // The roles order the groups (MET-1081). A failed read or an older daemon: the presets.
+  const [roles, setRoles] = useState<Role[]>();
+  useEffect(() => {
+    let live = true;
+    void readRoles(selectedProject()).then(
+      (answer) => {
+        if (live && Array.isArray(answer?.roles) && answer.roles.length > 0) setRoles(answer.roles);
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+
   // The harness cards carry each harness's capabilities; without a card, a menu stays off.
   const [cards, setCards] = useState<Map<string, HarnessCard>>(new Map());
   useEffect(() => {
@@ -637,18 +782,27 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
   }, [wantedKey, cards, askModels]);
 
   // The card grid keeps the pin rule: the card under the pointer or focus keeps its place
-  // until both leave (MET-61). One group over the whole grid (review R3): the cards pin
-  // against the grid's order, so a live roster change never moves the pinned card, even
-  // when a teammate is inserted before it — while every card still renders its latest
-  // live state. An open menu counts as focus, so a save never moves a card.
-  const groups = useMemo(() => snapshot && [{ id: "team", rows: snapshot.agents }], [snapshot]);
-  const { shown, rowProps } = usePin<AgentView, { id: string; rows: AgentView[] }>(
+  // until both leave (MET-61). The role groups stack in one list (MET-1081), so the groups
+  // above a pinned card hold too: a live roster change never moves the pinned card, even
+  // when a teammate joins a group above it, and an agent that changes role moves to its
+  // new group only at release — while every card still renders its latest live state. An
+  // open menu counts as focus, so a save never moves a card.
+  const groups = useMemo(() => snapshot && roleGroups(snapshot.agents, roles), [snapshot, roles]);
+  const { shown, rowProps, pinned } = usePin<AgentView, RoleGroup>(
     groups,
     (agent) => agent.name,
     // Order only (review R3): a held card renders its latest live state, so a run start
     // or finish above an open picker shows at once instead of waiting for the release.
+    PIN_STACKED,
   );
-  const grid = shown?.[0]?.rows;
+  // The layout from the last render with no pin: while a card is pinned, the groups keep
+  // their order and spans from it (review R2, R3).
+  const unpinnedLayout = useRef<GroupLayout | undefined>(undefined);
+  const drawn = heldGroups(shown ?? [], pinned, unpinnedLayout.current);
+  if (pinned.length === 0) unpinnedLayout.current = layoutOf(drawn);
+  const kindOfRole = (role: string, rows: readonly AgentView[]) =>
+    roles?.find((r) => r.name === role)?.kind ??
+    (rows[0] === undefined ? undefined : agentKind(rows[0], roles));
 
   const detail = useDetailPane();
   // Set by the open member sheet while an edit is unsaved; the pane asks before it closes.
@@ -944,6 +1098,16 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
             The loop has no one to give Ready issues to. Add a teammate under [agents] in the repo's
             harnessd config.
           </StateNote>
+          <div className="grid gap-2">
+            <p className="text-meta text-muted-foreground">Roles to staff</p>
+            <ul aria-label="Roles to staff" className="flex flex-wrap gap-2">
+              {roleOrder(roles).map((name) => (
+                <li key={name}>
+                  <RoleChip agentRole={name} kind={roles?.find((r) => r.name === name)?.kind} />
+                </li>
+              ))}
+            </ul>
+          </div>
         </div>
       )}
       {team.status === "error" && (
@@ -958,117 +1122,154 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
           <div className={GRID}>
-            {grid?.map((agent) => {
-              if (agent === undefined) return null;
-              const save = saves[agent.name];
-              const pin = rowProps(agent.name);
-              const value = memberDraft(agent);
-              const list = models[value.harness];
-              return (
-                <Card
-                  className="row-span-3 grid min-w-0 grid-rows-subgrid gap-0 rounded-xl p-0 shadow-(--shadow-1) transition-[box-shadow,border-color] duration-(--dur-hover) ease-(--ease-out) hover:border-input hover:shadow-(--shadow-2)"
-                  data-agent-card=""
-                  data-agent-name={agent.name}
-                  key={agent.name}
-                  {...pin}
-                  onBlur={(event) => {
-                    const target = event.relatedTarget;
-                    if (
-                      target instanceof Element &&
-                      target.closest("[data-agent-menu]")?.getAttribute("data-agent-menu") ===
-                        agent.name
-                    )
-                      return;
-                    pin.onBlur(event);
-                  }}
+            {drawn.map((group) =>
+              group.rows.length === 0 ? null : (
+                <section
+                  aria-labelledby={`role-group-${group.id}`}
+                  className={cn(
+                    "grid min-w-0 grid-cols-subgrid grid-rows-subgrid row-span-(--group-rows-1) sm:row-span-(--group-rows-2) xl:row-span-(--group-rows-3)",
+                    GROUP_SPAN[group.span],
+                  )}
+                  data-role-group={group.id}
+                  data-span={group.span}
+                  key={group.id}
+                  style={groupRows(group.rows.length, group.span)}
                 >
-                  {/* The opener stretches over the whole head; the coordinator's waiting
-                      link sits above it, so it stays its own valid link. */}
-                  <div className="relative grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_1fr] items-start gap-x-4 gap-y-1.5 px-5 pt-5 pb-4">
-                    <AgentAvatar
-                      agentRole={agent.role}
-                      kind={agent.kind}
-                      className="row-span-2"
-                      character={agent.character}
-                      name={agent.name}
-                      size={56}
-                      state={stateOf(agent)}
-                      stateMotion
-                    />
-                    <button
-                      aria-expanded={detail.id === agent.name}
-                      aria-label={`Show ${agent.name}'s activity`}
-                      className="min-w-0 self-start pt-1.5 text-left outline-none after:absolute after:inset-0 after:rounded-t-xl after:transition-colors after:duration-(--dur-hover) after:ease-(--ease-out) hover:after:bg-accent/40 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset"
-                      data-agent-opener={agent.name}
-                      onClick={() => openAgent(agent.name)}
-                      type="button"
-                    >
-                      <span className="team-name block truncate" data-slot="team-name">
-                        {agent.name}
-                      </span>
-                    </button>
-                    <div
-                      className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-start"
-                      data-slot="team-meta"
-                    >
-                      <RoleChip agentRole={agent.role} kind={agent.kind} />
-                      <FallbackMark agent={agent} />
-                      <StateLine
-                        agent={agent}
-                        className="min-w-0"
-                        coordinator={isCoordinator(agent) ? coordinator : undefined}
-                        holds={holds}
-                        issues={issues}
-                        paused={paused}
-                        setup={setup}
-                      />
-                    </div>
-                  </div>
-                  <RunSlot
-                    agent={agent}
-                    hold={agentLimit(agent, holds)}
-                    issueUrl={issueUrl}
-                    now={now}
-                    onIssue={openIssue}
-                    wins={winsFor(agent, snapshot.agents, merges)}
+                  <RoleGroupHead
+                    count={group.rows.length}
+                    kind={kindOfRole(group.id, group.rows)}
+                    role={group.id}
                   />
-                  <div className="grid content-start gap-2 border-t px-5 pt-3 pb-4">
-                    <CardPicks
-                      agent={agent}
-                      cards={cards}
-                      models={models}
-                      onHarness={(harness) =>
-                        void saveCard(agent, { harness, model: "", effort: "" })
-                      }
-                      onModel={(model, clearEffort) =>
-                        saveCard(
-                          agent,
-                          { ...memberDraft(agent), model, ...(clearEffort ? { effort: "" } : {}) },
-                          clearEffort,
-                        )
-                      }
-                      readOnlyOnly={isCoordinator(agent)}
-                      teamReady={!savePending && rowOf(agent.name) !== undefined}
-                      value={value}
-                    />
-                    {/* Only a failure grows the card; saving and saved read in the toolbar. */}
-                    {save?.kind === "error" && (
-                      <p className="wrap-anywhere text-destructive-foreground text-xs" role="alert">
-                        {save.text}
-                      </p>
-                    )}
-                    {list?.state === "failed" && (
-                      <p
-                        className="wrap-anywhere text-muted-foreground text-xs"
-                        id={modelsReasonId(agent.name)}
-                      >
-                        {list.reason}
-                      </p>
-                    )}
+                  <div className="contents">
+                    {group.rows.map((agent) => {
+                      if (agent === undefined) return null;
+                      const save = saves[agent.name];
+                      const pin = rowProps(agent.name);
+                      const value = memberDraft(agent);
+                      const list = models[value.harness];
+                      return (
+                        <Card
+                          className="row-span-3 grid min-w-0 grid-rows-subgrid gap-0 rounded-xl p-0 shadow-(--shadow-1) transition-[box-shadow,border-color] duration-(--dur-hover) ease-(--ease-out) hover:border-input hover:shadow-(--shadow-2)"
+                          data-agent-card=""
+                          data-agent-name={agent.name}
+                          key={agent.name}
+                          {...pin}
+                          onBlur={(event) => {
+                            const target = event.relatedTarget;
+                            if (
+                              target instanceof Element &&
+                              target
+                                .closest("[data-agent-menu]")
+                                ?.getAttribute("data-agent-menu") === agent.name
+                            )
+                              return;
+                            pin.onBlur(event);
+                          }}
+                        >
+                          {/* The opener stretches over the whole head; the coordinator's waiting
+                      link sits above it, so it stays its own valid link. */}
+                          <div className="relative grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_1fr] items-start gap-x-4 gap-y-1.5 px-5 pt-5 pb-4">
+                            <AgentAvatar
+                              agentRole={agent.role}
+                              kind={agent.kind}
+                              className="row-span-2"
+                              character={agent.character}
+                              name={agent.name}
+                              size={56}
+                              state={stateOf(agent)}
+                              stateMotion
+                            />
+                            <button
+                              aria-expanded={detail.id === agent.name}
+                              aria-label={`Show ${agent.name}'s activity`}
+                              className="min-w-0 self-start pt-1.5 text-left outline-none after:absolute after:inset-0 after:rounded-t-xl after:transition-colors after:duration-(--dur-hover) after:ease-(--ease-out) hover:after:bg-accent/40 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset"
+                              data-agent-opener={agent.name}
+                              onClick={() => openAgent(agent.name)}
+                              type="button"
+                            >
+                              <span className="team-name block truncate" data-slot="team-name">
+                                {agent.name}
+                              </span>
+                            </button>
+                            <div
+                              className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-start"
+                              data-slot="team-meta"
+                            >
+                              <RoleChip agentRole={agent.role} kind={agent.kind} />
+                              <span
+                                className="text-meta text-muted-foreground"
+                                data-slot="team-level"
+                              >
+                                {levelWord(rowOf(agent.name)?.level)}
+                              </span>
+                              <FallbackMark agent={agent} />
+                              <StateLine
+                                agent={agent}
+                                className="min-w-0"
+                                coordinator={isCoordinator(agent) ? coordinator : undefined}
+                                holds={holds}
+                                issues={issues}
+                                paused={paused}
+                                setup={setup}
+                              />
+                            </div>
+                          </div>
+                          <RunSlot
+                            agent={agent}
+                            hold={agentLimit(agent, holds)}
+                            issueUrl={issueUrl}
+                            now={now}
+                            onIssue={openIssue}
+                            wins={winsFor(agent, snapshot.agents, merges)}
+                          />
+                          <div className="grid content-start gap-2 border-t px-5 pt-3 pb-4">
+                            <CardPicks
+                              agent={agent}
+                              cards={cards}
+                              models={models}
+                              onHarness={(harness) =>
+                                void saveCard(agent, { harness, model: "", effort: "" })
+                              }
+                              onModel={(model, clearEffort) =>
+                                saveCard(
+                                  agent,
+                                  {
+                                    ...memberDraft(agent),
+                                    model,
+                                    ...(clearEffort ? { effort: "" } : {}),
+                                  },
+                                  clearEffort,
+                                )
+                              }
+                              readOnlyOnly={isCoordinator(agent)}
+                              teamReady={!savePending && rowOf(agent.name) !== undefined}
+                              value={value}
+                            />
+                            {/* Only a failure grows the card; saving and saved read in the toolbar. */}
+                            {save?.kind === "error" && (
+                              <p
+                                className="wrap-anywhere text-destructive-foreground text-xs"
+                                role="alert"
+                              >
+                                {save.text}
+                              </p>
+                            )}
+                            {list?.state === "failed" && (
+                              <p
+                                className="wrap-anywhere text-muted-foreground text-xs"
+                                id={modelsReasonId(agent.name)}
+                              >
+                                {list.reason}
+                              </p>
+                            )}
+                          </div>
+                        </Card>
+                      );
+                    })}
                   </div>
-                </Card>
-              );
-            })}
+                </section>
+              ),
+            )}
           </div>
         </ScrollArea>
       )}
