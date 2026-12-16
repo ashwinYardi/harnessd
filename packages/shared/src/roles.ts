@@ -3,12 +3,20 @@
 // names a preset role string.
 
 /** What the loop does with a run. A kind is code; a new kind is a harnessd issue (D-101). */
-export const ROLE_KINDS = ["builder", "reviewer", "qa", "advisor", "coordinator"] as const;
+export const ROLE_KINDS = [
+  "builder",
+  "reviewer",
+  "qa",
+  "advisor",
+  "architect",
+  "coordinator",
+] as const;
 export type RoleKind = (typeof ROLE_KINDS)[number];
 
-/** The kinds in role order: coordinator, builders, QA, reviewer, then advisors (D-010). */
+/** The kinds in role order: coordinator, architect, builders, QA, reviewer, then advisors (D-010, D-109). */
 export const ROLE_KIND_ORDER: readonly RoleKind[] = [
   "coordinator",
+  "architect",
   "builder",
   "qa",
   "reviewer",
@@ -427,9 +435,10 @@ export function withheldSkillsFor(allowed: readonly string[]): string[] {
   return PACK_SKILL_NAMES.filter((name) => !allowed.includes(name));
 }
 
-/** The preset whose look stands for each kind; an advisor reads, so it wears the reviewer's. */
+/** The preset whose look stands for each kind; an advisor wears the reviewer's, an architect the coordinator's (D-109). */
 const KIND_LOOK: Readonly<Record<RoleKind, PresetRoleName>> = {
   coordinator: "coordinator",
+  architect: "coordinator",
   builder: "backend",
   qa: "qa",
   reviewer: "reviewer",

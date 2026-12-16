@@ -543,3 +543,42 @@ test("enabled = false still turns a skill off for an agent that lists it (MET-34
     false,
   );
 });
+
+test("planMarkdown writes .harnessd/plan.md, excludes it, and never overwrites a tracked one (D-109)", async () => {
+  const f = await fixture();
+  const plan = "# Build plan: MET-2 (plan v1)\n\n## Goal\nDo it.\n";
+  const synced = await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree: f.worktree,
+    runId: "plan-1",
+    planMarkdown: plan,
+  });
+  assert.ok(synced.changed.includes(".harnessd/plan.md"));
+  assert.equal(await readFile(join(f.worktree, ".harnessd", "plan.md"), "utf8"), plan);
+  const excludes = await readFile(synced.excludesFile, "utf8");
+  assert.match(excludes, /\/\.harnessd\/plan\.md/);
+  assert.equal(git(f.worktree, ["status", "--porcelain", "--untracked-files=all"], synced.env), "");
+
+  const root = await mkdtemp(join(tmpdir(), "harnessd-wtsync-tracked-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  const globalDir = join(root, "global");
+  await mkdir(join(repo, ".harnessd"), { recursive: true });
+  await writeFile(join(repo, ".harnessd", "AGENTS.md"), "Workspace rules.\n");
+  await writeFile(join(repo, ".harnessd", "plan.md"), "Repo plan.\n");
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["add", "-f", ".harnessd/AGENTS.md", ".harnessd/plan.md"]);
+  git(repo, ["commit", "-q", "-m", "init"]);
+  const worktree = join(root, "wt");
+  git(repo, ["worktree", "add", "-q", "-b", "met-3", worktree]);
+  const tracked = await syncWorktree({
+    repoDir: repo,
+    globalDir,
+    worktree,
+    runId: "plan-2",
+    planMarkdown: "New plan.\n",
+  });
+  assert.equal(await readFile(join(worktree, ".harnessd", "plan.md"), "utf8"), "Repo plan.\n");
+  assert.ok(!tracked.changed.includes(".harnessd/plan.md"));
+});

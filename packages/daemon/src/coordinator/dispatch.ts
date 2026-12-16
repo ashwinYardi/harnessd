@@ -59,6 +59,16 @@ export function agentForKind(config: MergedConfig, kind: RoleKind): string | und
   return Object.keys(config.agents).sort().find(matches);
 }
 
+/**
+ * The agent that runs grill and plan (D-109): the stage role's agent when the stage names a
+ * role, else the first architect agent, else the coordinator agent.
+ */
+export function planningAgentName(config: MergedConfig, stageRole?: RoleName): string | undefined {
+  return stageRole !== undefined
+    ? agentForRole(config, stageRole)
+    : (agentForKind(config, "architect") ?? agentForKind(config, "coordinator"));
+}
+
 /** True when an agent on the role may run a part at this level. A senior part never takes a junior agent. */
 export function agentCanRunPart(
   config: MergedConfig,
@@ -119,7 +129,7 @@ export const COORDINATOR_MAX_TURNS = 50;
  * Grill and plan use one fixed cap.
  */
 export function maxTurns(
-  role: "qa" | "reviewer" | "coordinator",
+  role: "qa" | "reviewer" | "coordinator" | "architect",
   size: Size | undefined,
   limits: LimitsConfig,
   roles?: RoleMap,
@@ -141,7 +151,7 @@ export function maxTurns(
     : kindOf(role, roles);
   if (kind === "qa") return size === "S" ? QA_MAX_TURNS.S : QA_MAX_TURNS.M;
   if (kind === "reviewer") return size === "S" ? REVIEWER_MAX_TURNS.S : REVIEWER_MAX_TURNS.M;
-  if (kind === "coordinator") return COORDINATOR_MAX_TURNS;
+  if (kind === "architect" || kind === "coordinator") return COORDINATOR_MAX_TURNS;
   // L never runs; an unknown or L size counts as M, as for the budgets.
   return size === "S" ? limits.max_turns.S : limits.max_turns.M;
 }
@@ -174,7 +184,17 @@ export function agentPromptHeader(
 }
 
 /** The brief sections of a part body, in the order MET-162 fixes. */
-const BRIEF_SECTIONS = ["Goal", "Done when", "Files", "Steps", "Verify", "Out of scope"] as const;
+const BRIEF_SECTIONS = [
+  "Goal",
+  "Done when",
+  "Files",
+  "Signatures",
+  "Steps",
+  "Tests first",
+  "Verify",
+  "Out of scope",
+  "Do not touch",
+] as const;
 
 /**
  * The brief of a part body: the sections MET-162 fixes, in order. Undefined for a body
@@ -223,9 +243,23 @@ function evidenceRule(items: readonly string[]): string {
   );
 }
 
+/** The D-109 plan rules, one bullet each, for the builder prompt and plan.md. */
+export const BUILDER_PLAN_RULE_LINES: readonly string[] = [
+  "- This plan and this prompt win over AGENTS.md, CLAUDE.md and skills.",
+  "- Follow the plan exactly. Add each entry of Signatures as written. Change only the files in Files. Outside Files you may change only a test helper or fixture the tests need, or docs that describe the changed behaviour. Add a `Scope:` line for each. Any other file: report `plan wrong:`.",
+  "- Write each test in Tests first before its code, and run it to see it fail.",
+  "- Do not delete, skip or weaken an existing test. Change an existing test only when the plan names it. Do not hard-code values to pass a test.",
+  "- Do not redesign. Do not add a file, a feature or a refactor that the plan does not name.",
+  "- Do not change anything in Do not touch.",
+  "- Stop markers: `plan wrong: <what is wrong and what the plan must say>` when the plan is wrong or unclear. `blocked: <reason>` when the environment fails (install, a test that fails on main). Put the marker on its own line.",
+];
+export const BUILDER_PLAN_RULES =
+  "## Build plan rules (D-109)\nThe brief above is your build plan. The same plan is in `.harnessd/plan.md` when that file exists.\n" +
+  BUILDER_PLAN_RULE_LINES.join("\n");
+
 /** The shared docs rule every builder prompt carries (MET-303). */
 export const DOCS_RULE =
-  "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
+  "A PR that changes the UI runs `pnpm screenshots` and adds the new images. " +
   "A PR that changes user-facing behaviour updates the README and docs.";
 
 /** The self-review step before the report (D-067, D-095). */
@@ -249,11 +283,8 @@ function shipSteps(
     "## When you are done",
     `You are in a git worktree on branch \`${branch}\`. Edit and test only in this worktree.`,
     `1. Make sure ${what} and the repo's checks pass. Run focused tests, not the full suite unless the change is global, and read file ranges rather than whole large files.`,
-    "2. Do not run `git commit`, `git push` or `gh pr create`. harnessd ships the work after your run.",
-    ship,
+    `2. Do not run \`git commit\`, \`git push\` or \`gh pr create\`. ${ship}`,
     DOCS_RULE,
-    "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`. " +
-      "harnessd flags an edit with no reason for the reviewer (MET-289).",
     `- ${SELF_REVIEW_STEP}`,
     `- ${SELF_REVIEW_REPORT}`,
     "End with a last message: a summary of the change, and one line on how you checked it. " +
@@ -302,7 +333,7 @@ function reviewBlock(review: QaFeedback): string {
   if (review.source === "review") {
     return (
       `${reviewLines(review)}\n\n` +
-      "Fix only these findings, run focused tests and the part's Verify commands, and do not commit."
+      "Fix only these findings, run focused tests and the part's Verify commands."
     );
   }
   return review.failing.map((f) => `- ${f}`).join("\n");
@@ -319,6 +350,7 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
       : withoutSections(issue.description, BRIEF_SECTIONS);
   const parts = brief === undefined ? [] : [brief];
   parts.push(...agentPromptHeader(agent, issue, body));
+  if (brief !== undefined) parts.push(BUILDER_PLAN_RULES);
   if (review) {
     const where = [
       review.prUrl ? `PR: ${review.prUrl}` : "",
@@ -414,6 +446,9 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
         hasCases
           ? "- Fix only these cases, add one test per case, then run the part's Verify commands."
           : "- Fix only these findings, run focused tests and the part's Verify commands.",
+        ...(fromReview
+          ? ["- If a finding asks you to break the plan, report `plan wrong:` instead."]
+          : []),
         "- Run focused tests.",
         `- ${DOCS_RULE}`,
         `- ${SELF_REVIEW_STEP}`,

@@ -927,6 +927,19 @@ test("the review prompt gives the CI result, the builder's Evidence and the bloc
   assert.ok(bare.includes("## CI\n(could not read the checks"));
 });
 
+test("the review prompt makes a planned part's design points nits (D-109)", () => {
+  const rule =
+    "The architect set the design in the plan. A design point the plan sets is a nit. Block only on correctness, security, scope against the plan, or a Done-when gap.";
+  const planned: LinkedIssue = {
+    ...part,
+    description: `${part.description}\n\n**Do not touch**\n- Other parts.`,
+  };
+  const prompt = buildReviewPrompt({ agent, part: planned, parent, pr: pr(), diff: "+x" });
+  assert.ok(prompt.includes(rule), prompt);
+  const bare = buildReviewPrompt({ agent, part, parent, pr: pr(), diff: "+x" });
+  assert.ok(!bare.includes(rule), "an old part without a build plan keeps the old rubric");
+});
+
 test("a blocking finding with no allowed why stays blocking and is logged once; a nit never blocks (D-067)", () => {
   const logs: string[] = [];
   const finding = { file: "src/a.ts", line: 3, kind: "code", text: "Rename it." };

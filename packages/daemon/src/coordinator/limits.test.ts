@@ -8,6 +8,7 @@ import {
   afterRead,
   configOnHarness,
   FIRST_BACKOFF_MS,
+  HARNESS_ORDER,
   type HarnessAvailability,
   harnessCandidates,
   harnessForRun,
@@ -352,4 +353,9 @@ test("configOnHarness uses each step's own model, then the harness default (D-08
   assert.equal(configOnHarness(agent, "opencode").model, "p/m");
   assert.equal(configOnHarness(agent, "claude-code").model, "opus");
   assert.equal("fallbacks" in configOnHarness(agent, "codex"), false);
+});
+
+test("HARNESS_ORDER.architect uses the coordinator order (D-109)", () => {
+  assert.deepEqual(HARNESS_ORDER.architect, ["claude-code", "codex"]);
+  assert.deepEqual(HARNESS_ORDER.architect, HARNESS_ORDER.coordinator);
 });

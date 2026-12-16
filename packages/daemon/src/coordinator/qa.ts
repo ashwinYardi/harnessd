@@ -49,7 +49,7 @@ import { extractJson, runForReply } from "./grill.ts";
 import { NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
-import { type AgentMemory, memorySection } from "./prompt.ts";
+
 import {
   freePort,
   type ProjectQaContext,
@@ -63,7 +63,13 @@ import {
   startQaApp,
 } from "./qa-app.ts";
 import { readPartQa } from "./scope-labels.ts";
-import { extractSection, readPartMarker, readPartRepo, sectionList } from "./split.ts";
+import {
+  extractSection,
+  readPartMarker,
+  readPartRepo,
+  sectionList,
+  withoutSections,
+} from "./split.ts";
 import type { LoopState, NotJudgedCount, QaCase, ReviewedHead } from "./state.ts";
 
 // The review parser reuses the QA parse steps (MET-223, D-041, D-052).
@@ -952,9 +958,16 @@ export function qaNeedsAgent(part: LinkedIssue, scope: PartQa | undefined): bool
  * What QA checks for one part (MET-162): the part's own "Done when" items, plus one last
  * item "Verify". A body without those sections falls back to the parent's checklist.
  */
+export const PLAN_ITEM = "Plan";
+
+/** True when the part body carries a Do not touch section (D-109). */
+export function partHasPlan(part: LinkedIssue): boolean {
+  return extractSection(part.description, "Do not touch") !== "";
+}
+
 export function qaChecklist(parent: Issue, part?: LinkedIssue): string[] {
   if (part !== undefined && partHasItems(part)) {
-    return [...partItems(part), "Verify"];
+    return [...partItems(part), ...(partHasPlan(part) ? [PLAN_ITEM] : []), "Verify"];
   }
   return parentChecklist(parent);
 }
@@ -992,8 +1005,6 @@ export interface QaPromptInput {
   /** The part's Verify commands, each with what it must show (MET-162). */
   verify?: string[];
   tests: TestRun;
-  /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
-  memory?: AgentMemory;
   /** The running app, when the repo declares one (MET-177, D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
   /** Every running app of a `project` round (D-097); replaces `app` when set. */
@@ -1076,7 +1087,6 @@ export function buildQaPrompt(input: QaPromptInput): string {
     checklist,
     verify,
     tests,
-    memory,
     app,
     apps,
     evidence,
@@ -1088,6 +1098,10 @@ export function buildQaPrompt(input: QaPromptInput): string {
   const out = agentPromptHeader(agent, qa);
   const ownItems = partHasItems(part);
   const doneWhen = ownItems ? `${part.key}: ${part.title}` : `${parent.key}: ${parent.title}`;
+  const brief = withoutSections(
+    part.description,
+    ownItems ? ["Grill calls", "Done when", "Verify"] : ["Grill calls"],
+  );
 
   let fileList: string;
   if (files === undefined) fileList = "(could not list them; run `gh pr diff`)";
@@ -1122,7 +1136,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
     `## Tests\nharnessd ran the repo's tests in this worktree before you started: ${describeTests(tests)}.\n` +
       `\`\`\`text\n${tail(tests.output, MAX_TEST_TAIL) || "(no output)"}\n\`\`\``,
     ...(live === undefined ? (app === undefined ? [] : [appSection(app)]) : [appsSection(live)]),
-    `## Part brief\n${part.description.trim() || "(none)"}`,
+    `## Part brief\n${brief || "(none)"}`,
     `## Done when (${doneWhen})\n${checklist.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
     `## Builder evidence\n${evidence?.trim() || "(the PR body has no Evidence section)"}`,
     ...(verify !== undefined && verify.length > 0
@@ -1145,6 +1159,11 @@ export function buildQaPrompt(input: QaPromptInput): string {
             "- Judge each item only from the test results: an item passes when a test that ran proves it. The CI result and the diff are context, not evidence.",
             "- An item is about behaviour: name the test or command output that proves it.",
             "- This worktree is a detached checkout of the PR head. Do not edit files, commit, push, comment or review: harnessd posts the review from your verdict.",
+            ...(checklist.includes(PLAN_ITEM)
+              ? [
+                  "- The item `Plan` checks the build plan in the part brief (D-109). It passes only when the change edits only the Files (or a file with a `Scope:` line), adds each Signature as written, has each Tests-first test, and leaves each Do-not-touch entry unchanged. Quote the plan entry for each point in its evidence.",
+                ]
+              : []),
             "- The last item, `Verify`, passes only when each Verify command ran and its result is quoted.",
             "- `testsPassed` is false when any test or check you ran fails.",
           ]
@@ -1155,12 +1174,16 @@ export function buildQaPrompt(input: QaPromptInput): string {
             "- Such an item fails only when no test proves it, and then the case's `actual` says which test is missing. A case never asks for a secret, an account or a different sandbox.",
             "- The diff shows what changed and where to look. It is not evidence: each item's evidence is the command you ran, the response you got, or the screenshot path. An item passes only with that evidence.",
             "- This worktree is a detached checkout of the PR head. Do not edit files, commit, push, comment or review: harnessd posts the review from your verdict.",
+            ...(checklist.includes(PLAN_ITEM)
+              ? [
+                  "- The item `Plan` checks the build plan in the part brief (D-109). It passes only when the change edits only the Files (or a file with a `Scope:` line), adds each Signature as written, has each Tests-first test, and leaves each Do-not-touch entry unchanged. Quote the plan entry for each point in its evidence.",
+                ]
+              : []),
             "- The last item, `Verify`, passes only when each Verify command ran and its result is quoted.",
             "- `testsPassed` is false when any test or check you ran fails.",
           ]),
     ].join("\n"),
   );
-  if (memory) out.push(memorySection(memory));
   out.push(
     `## Verdict\nYour final message is strict JSON only, no prose and no code fence, with exactly ${checklist.length} ` +
       `item(s), one per item above in the order listed, \`text\` copied from the list. ` +
@@ -1630,8 +1653,6 @@ export interface QaRunDeps {
    * harness files there (MET-55). Returns env for the agent run. A throw is an error review.
    */
   prepare?: (worktree: string, runId: string, repo?: string) => Promise<Record<string, string>>;
-  /** The vaults, named in the QA prompt. */
-  memory?: AgentMemory;
   /**
    * Aborted by a pause: the tests and the QA agent are stopped, no review is posted and
    * the worktree in use is kept for the loop to record. The result is then `cancelled`.
@@ -2041,7 +2062,6 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
                       ? {}
                       : { app: appInput }
                     : { apps: appsInput }),
-                  ...(deps.memory ? { memory: deps.memory } : {}),
                   ...(input.evidence?.[part.id] === undefined
                     ? {}
                     : { evidence: input.evidence[part.id] }),

@@ -147,7 +147,7 @@ test("the full loop runs on markdown tasks: grill, split, build, review, QA, mer
   // QA: the QA task runs on the reviewed head and approves.
   assert.deepEqual((await t.loop.tick()).dispatched, ["T-3"]);
   await settle();
-  (await nextRun(adapter, 3)).finish("ok", undefined, verdict(true, true, true));
+  (await nextRun(adapter, 3)).finish("ok", undefined, verdict(true, true, true, true));
   await t.loop.idle();
   assert.equal(t.gh.reviews.at(-1)?.event, "APPROVE", t.logs.join("\n"));
   assert.match(await taskFile(r.repo, "T-3"), /approved/i);

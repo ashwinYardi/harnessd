@@ -110,9 +110,11 @@ export function stageRows(stages: readonly WorkflowStage[]): StageRow[] {
   });
 }
 
-/** The stage's role: its own, else the preset role of its kind (D-101). */
+/** The stage's role: its own, else the preset role of its kind (D-101, D-109). */
 export function stageRole(stage: WorkflowStage): string {
-  return stage.role ?? presetRolesOfKind(stage.kind).join(" or ");
+  if (stage.role !== undefined) return stage.role;
+  if (stage.id === "grill" || stage.id === "plan") return "architect, else coordinator";
+  return presetRolesOfKind(stage.kind).join(" or ");
 }
 
 export const WHEN_TEXT = { always: "Always", scope: "By part scope" } as const;

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { MetricsView, TicketMetrics } from "@harnessd/shared";
+import { type MetricsView, resolveRoles, type TicketMetrics } from "@harnessd/shared";
 import { BODY, cleanupRoots, fakeAdapter, nextRun, plan, setup } from "./loop-fakes.test-util.ts";
 import {
   createFileMetricsStore,
@@ -15,6 +15,7 @@ import {
   METRICS_MAX_TICKETS,
   type MetricsState,
   type MetricsStore,
+  metricsRoleOf,
   metricsStatePath,
   totals,
   withMetrics,
@@ -755,4 +756,9 @@ test("a malformed Studio stops map is dropped and legacy run-stop counters still
   assert.equal(tickets.old?.studio, undefined);
   assert.equal(tickets.malformed?.key, "MET-2");
   assert.equal(tickets.malformed?.studio?.stops, undefined);
+});
+
+test("metricsRoleOf maps an architect-kind role to coordinator (D-109)", () => {
+  const roles = resolveRoles({ roles: { planner: { kind: "architect" } } });
+  assert.equal(metricsRoleOf("planner", roles), "coordinator");
 });

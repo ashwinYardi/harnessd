@@ -127,7 +127,11 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Teammate character.** A saved random Open Peeps preset from a curated mixed set. It stays stable across restarts, and its expression follows the teammate’s state. A rename gives a new character.
 
-**Kind**: what the loop does with a run: `builder`, `reviewer`, `qa`, `advisor` or `coordinator`. Kinds are fixed in code (D-101). _Avoid_: type, role, when you mean the kind.
+**Kind**: what the loop does with a run: `builder`, `reviewer`, `qa`, `advisor`, `architect` or `coordinator`. Kinds are fixed in code (D-101, D-109). _Avoid_: type, role, when you mean the kind.
+
+**Architect**: the agent kind that grills each issue and writes each part's build plan (D-109). _Avoid_: planner.
+
+**Build plan**: a part's exact plan: files, signatures, steps, tests first, verify commands and what not to touch (D-109). _Avoid_: spec, when you mean the build plan.
 
 **Role**: a duty in a Project, with its kind, skills, instructions and file areas, such as `backend` or `docs`. Roles are Project data; the five default roles are presets (D-101). _Avoid_: lane, position.
 

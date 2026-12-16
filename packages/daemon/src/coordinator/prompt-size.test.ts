@@ -13,7 +13,12 @@ import { MEMORY_TOOLS } from "../memory/server.ts";
 import { generateSyncFiles, opencodeSettings } from "../sync/generate.ts";
 import { buildPartPrompt } from "./dispatch.ts";
 import { buildPlanPrompt, type PlanPart } from "./plan.ts";
-import { buildGrillPrompt, type GrillContext } from "./prompt.ts";
+import {
+  buildGrillPrompt,
+  type GrillContext,
+  loadGrillContext,
+  loadGrillMethod,
+} from "./prompt.ts";
 import { buildQaPrompt } from "./qa.ts";
 import { formatPartDescription } from "./split.ts";
 import { withheldSkills } from "./worktree-sync.ts";
@@ -111,6 +116,22 @@ test("the four prompt kinds stay within their measured size", () => {
   assert.ok(plan < 200_000, `plan ${plan}`);
   assert.ok(part < 20_000, `part ${part}`);
   assert.ok(qa < 60_000, `qa ${qa}`);
+});
+
+test("the real grill and plan prompts stay under 100k chars", async () => {
+  const context = await loadGrillContext(REPO);
+  context.method = await loadGrillMethod(join(REPO, ".claude/skills"));
+  const issue = issues.clear as Issue;
+  const grill = report(
+    "real grill prompt",
+    size(buildGrillPrompt({ issue, context, instructions: "" })),
+  );
+  const plan = report(
+    "real plan prompt",
+    size(buildPlanPrompt({ issue, context, instructions: "" })),
+  );
+  assert.ok(grill < 100_000, `grill ${grill}`);
+  assert.ok(plan < 100_000, `plan ${plan}`);
 });
 
 test("the committed skill pack a worktree loads loses the skills a run does not use", () => {

@@ -4,6 +4,7 @@
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  type Call,
   type HarnessId,
   isEscalationTrigger,
   isHarnessId,
@@ -17,6 +18,7 @@ import {
 import { writeJsonAtomic } from "../control/files.ts";
 import type { ReviewEvent } from "../github/client.ts";
 import type { WorktreeKeepReason } from "../worktrees/index.ts";
+import type { PartPlanRecord } from "./part-plan.ts";
 import type { ReviewEscalation, ReviewFinding, ReviewNotJudged } from "./review.ts";
 import type { ReviewDecision, ReviewFixHint } from "./review-decision.ts";
 
@@ -553,6 +555,8 @@ export interface LoopState {
    * Missing means no previous count. Optional for old files.
    */
   qaFailingCases?: Record<string, number>;
+  /** Each part's build plan, by part id (D-109). Optional for old files. */
+  partPlans?: Record<string, PartPlanRecord>;
   /** The workflow version each in-flight parent is pinned to (MET-1078). Optional for old files. */
   workflowPins?: Record<string, WorkflowPin>;
   /** Later parents held by a build-time file overlap, per later parent id (D-096). */
@@ -1488,6 +1492,101 @@ function triageState(value: unknown): TriageState | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** A part plan record whose plan holds the fields the loader checks (D-109). */
+function validPlanPart(plan: unknown): plan is PartPlanRecord["plan"] {
+  if (typeof plan !== "object" || plan === null || Array.isArray(plan)) return false;
+  const p = plan as Record<string, unknown>;
+  const isStrings = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((entry) => typeof entry === "string");
+  for (const key of ["role", "title", "size", "goal", "outOfScope"]) {
+    if (typeof p[key] !== "string" || p[key] === "") return false;
+  }
+  for (const key of ["files", "steps"]) {
+    if (!isStrings(p[key])) return false;
+  }
+  for (const key of ["signatures", "tests", "doNotTouch"]) {
+    if (p[key] !== undefined && !isStrings(p[key])) return false;
+  }
+  if (p.decisions !== undefined) {
+    if (!Array.isArray(p.decisions)) return false;
+    for (const entry of p.decisions) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+      const decision = entry as Record<string, unknown>;
+      if (typeof decision.id !== "string" || typeof decision.line !== "string") return false;
+    }
+  }
+  if (!Array.isArray(p.verify)) return false;
+  for (const entry of p.verify) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+    const verify = entry as Record<string, unknown>;
+    if (typeof verify.run !== "string" || typeof verify.expect !== "string") return false;
+  }
+  return true;
+}
+
+/** Loads the stored part plan records from loop.json, dropping malformed entries (D-109). */
+export function partPlanRecords(raw: unknown): Record<string, PartPlanRecord> {
+  const out: Record<string, PartPlanRecord> = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+    const r = value as Partial<PartPlanRecord> & Record<string, unknown>;
+    if (typeof r.parentId !== "string" || r.parentId === "") continue;
+    if (typeof r.parentKey !== "string" || r.parentKey === "") continue;
+    if (typeof r.key !== "string" || r.key === "") continue;
+    if (typeof r.index !== "number" || !Number.isInteger(r.index) || r.index < 0) continue;
+    if (typeof r.version !== "number" || !Number.isInteger(r.version) || r.version < 1) continue;
+    if (!isoString(r.at)) continue;
+    if (!Array.isArray(r.doneWhen) || !r.doneWhen.every((item) => typeof item === "string")) {
+      continue;
+    }
+    if (!Array.isArray(r.calls)) continue;
+    if (!validPlanPart(r.plan)) continue;
+    const calls: Call[] = [];
+    for (const call of r.calls) {
+      if (typeof call !== "object" || call === null || Array.isArray(call)) continue;
+      const c = call as unknown as Record<string, unknown>;
+      if (
+        typeof c.question !== "string" ||
+        typeof c.answer !== "string" ||
+        typeof c.basis !== "string"
+      ) {
+        continue;
+      }
+      calls.push({
+        question: c.question,
+        answer: c.answer,
+        basis: c.basis,
+      });
+    }
+    if (r.replans !== undefined) {
+      if (typeof r.replans !== "number" || !Number.isInteger(r.replans) || r.replans < 0) {
+        continue;
+      }
+    }
+    const record: PartPlanRecord = {
+      parentId: r.parentId,
+      parentKey: r.parentKey,
+      key: r.key,
+      index: r.index,
+      plan: r.plan,
+      doneWhen: [...r.doneWhen],
+      calls,
+      version: r.version,
+      at: r.at,
+    };
+    if (r.replans !== undefined) record.replans = r.replans;
+    if (typeof r.pending === "object" && r.pending !== null && !Array.isArray(r.pending)) {
+      const p = r.pending as Record<string, unknown>;
+      if (typeof p.reason === "string" && p.reason !== "" && isoString(p.at)) {
+        record.pending = { reason: p.reason, at: p.at };
+      }
+    }
+    out[id] = record;
+  }
+  return out;
+}
+
 /** Reads a state file's JSON, keeping only well-formed parts. Throws on anything unreadable. */
 export function parseLoopState(text: string): LoopState {
   const raw = JSON.parse(text) as Partial<LoopState> | null;
@@ -1542,6 +1641,7 @@ export function parseLoopState(text: string): LoopState {
   const parentSlots =
     raw.parentSlots === undefined ? undefined : parentSlotRecords(raw.parentSlots);
   const qaFailingCases = counts(raw.qaFailingCases);
+  const partPlans = partPlanRecords(raw.partPlans);
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1574,6 +1674,7 @@ export function parseLoopState(text: string): LoopState {
     ...(raw.splits === undefined ? {} : { splits: splitRecords(raw.splits) }),
     ...(parentSlots !== undefined && Object.keys(parentSlots).length > 0 ? { parentSlots } : {}),
     ...(Object.keys(qaFailingCases).length > 0 ? { qaFailingCases } : {}),
+    ...(Object.keys(partPlans).length > 0 ? { partPlans } : {}),
     ...(workflowPins === undefined ? {} : { workflowPins }),
     ...(raw.overlapHolds === undefined
       ? {}

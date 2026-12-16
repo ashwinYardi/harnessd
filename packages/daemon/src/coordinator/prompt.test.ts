@@ -9,6 +9,9 @@ import { ESCALATION_TRIGGERS, type Issue } from "@harnessd/shared";
 import {
   BUILT_IN_GRILL_METHOD,
   buildGrillPrompt,
+  decisionIndex,
+  GRILL_REPLY_SHAPE,
+  inlineDecisionRecords,
   loadGrillContext,
   loadGrillMethod,
   memorySection,
@@ -19,7 +22,7 @@ const issues = JSON.parse(
 ) as Record<string, Issue>;
 const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 
-test("prompt includes the issue, the spec, every decision record and the D-011 triggers", async () => {
+test("prompt includes the issue, the spec, the decision index and the D-011 triggers", async () => {
   const context = await loadGrillContext(repoRoot);
   assert.ok(context.decisions.some((d) => d.name.startsWith("D-011")));
   const issue = issues.clear as Issue;
@@ -31,13 +34,91 @@ test("prompt includes the issue, the spec, every decision record and the D-011 t
   assert.match(prompt, /## Coordinator instructions\nKeep the board honest\./);
   assert.ok(prompt.includes(context.spec), "spec text");
   assert.match(prompt, /## Autonomy loop/);
-  for (const d of context.decisions) {
-    assert.ok(prompt.includes(`### ${d.name}\n${d.text}`), d.name);
-  }
+  assert.match(prompt, /## Decision index \(docs\/decisions\/\)/);
+  assert.ok(prompt.includes(decisionIndex(context.decisions)));
+  assert.match(prompt, /Read any other record by its path before you rely on it\./);
+  assert.doesNotMatch(prompt, /### D-011/, "the issue names no record, so none is inlined");
   assert.match(prompt, /D-011 Autopilot; ask only when worth it/);
   for (const t of ESCALATION_TRIGGERS) assert.ok(prompt.includes(`- ${t}: `), t);
   assert.match(prompt, /strict JSON only/);
-  assert.match(prompt, /"escalation": null \| \{ "trigger"/);
+  assert.equal(prompt.trimEnd().endsWith(GRILL_REPLY_SHAPE), true, "the shape is the last block");
+});
+
+test("decisionIndex writes one line per record with its status and amendments", () => {
+  const records = [
+    {
+      name: "D-049-plan.md",
+      text: "# D-049 The brief\n\nStatus: accepted 2026-11-23. Issue: MET-162. Amended by D-071 (2026-11-29): smaller.\n",
+    },
+    {
+      name: "D-071-split.md",
+      text: "# D-071 The split\n\nStatus: accepted 2026-11-29. Amends D-049.\n",
+    },
+  ];
+  assert.equal(
+    decisionIndex(records),
+    [
+      "D-049 The brief — accepted 2026-11-23; amended by D-071 — docs/decisions/D-049-plan.md",
+      "D-071 The split — accepted 2026-11-29 — docs/decisions/D-071-split.md",
+    ].join("\n"),
+  );
+});
+
+test("only records the issue names and the records they amend or are amended by are inlined", () => {
+  const records = [
+    { name: "D-049-plan.md", text: "# D-049 The brief\n\nStatus: accepted. Amends D-040." },
+    {
+      name: "D-071-split.md",
+      text: "# D-071 The split\n\nStatus: accepted. Amends D-049. Amended by D-072.",
+    },
+    { name: "D-040-spend.md", text: "# D-040 Token spend\n\nStatus: accepted." },
+    { name: "D-999-other.md", text: "# D-999 Something else\n\nStatus: accepted." },
+  ];
+  const issue: Issue = {
+    ...(issues.clear as Issue),
+    title: "Trim the plan",
+    description: "**Spec links**\n- D-049\n\n**Size**: M",
+  };
+  const inlined = inlineDecisionRecords(issue, records).map((record) => record.name);
+  assert.deepEqual(inlined, ["D-049-plan.md", "D-071-split.md", "D-040-spend.md"]);
+  const prompt = buildGrillPrompt({ issue, context: { spec: "", decisions: records } });
+  for (const record of records.slice(0, 3)) {
+    assert.ok(prompt.includes(`### ${record.name}\n${record.text}`), record.name);
+  }
+  assert.doesNotMatch(prompt, /### D-999-other\.md\n/);
+  assert.match(prompt, /D-999 Something else — accepted — docs\/decisions\/D-999-other\.md/);
+});
+
+test("the grill prompt puts data first and the rules and reply shape last", () => {
+  const prompt = buildGrillPrompt({
+    issue: issues.taste as Issue,
+    context: {
+      spec: "THE SPEC",
+      decisions: [{ name: "D-014-limits.md", text: "# D-014 Limits\n\nStatus: accepted." }],
+      glossary: "**Pin**: a commit.",
+    },
+    instructions: "THE INSTRUCTIONS",
+  });
+  const order = [
+    "## Spec (docs/SPEC.md)",
+    "## Decision index (docs/decisions/)",
+    "## Decision records (docs/decisions/)",
+    "## Glossary (GLOSSARY.md)",
+    "## Issue MET-42",
+    "## Task",
+    "## Method: grill-with-docs",
+    "## Coordinator instructions",
+    "## Reply",
+  ].map((section) => prompt.indexOf(section));
+  assert.ok(
+    order.every((at) => at >= 0),
+    prompt,
+  );
+  assert.deepEqual(
+    order,
+    [...order].sort((a, b) => a - b),
+  );
+  assert.equal(prompt.trimEnd().endsWith(GRILL_REPLY_SHAPE), true);
 });
 
 test("loadGrillContext reads docs/ and tolerates a repo without them", async () => {

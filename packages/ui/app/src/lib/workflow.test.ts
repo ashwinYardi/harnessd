@@ -30,6 +30,14 @@ test("a stage with no role reads the preset role of its kind", () => {
   assert.equal(stageRole({ ...build, role: "docs" }), "docs");
 });
 
+test("a grill or plan stage with no role reads architect, else coordinator (D-109)", () => {
+  const grill = DEFAULT_WORKFLOW.find((s) => s.id === "grill");
+  const plan = DEFAULT_WORKFLOW.find((s) => s.id === "plan");
+  assert.ok(grill && plan);
+  assert.equal(stageRole(grill), "architect, else coordinator");
+  assert.equal(stageRole(plan), "architect, else coordinator");
+});
+
 const version = (n: number, basedOn: number, stages = DEFAULT_WORKFLOW): WorkflowVersionView => ({
   version: n,
   at: "2026-12-15T10:00:00.000Z",

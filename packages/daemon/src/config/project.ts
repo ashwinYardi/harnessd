@@ -7,9 +7,12 @@ import {
   type Agent,
   ConfigError,
   DEFAULT_AGENTS,
+  DEFAULT_ARCHITECT,
   isRecord,
+  kindOf,
   type MergedConfig,
   parseConfigFile,
+  roleAllowedSkills,
 } from "@harnessd/shared";
 import { tomlKey, tomlString, tomlStringArray } from "../sync/format.ts";
 import { loadConfig, parseConfigText, parseToml } from "./load.ts";
@@ -268,6 +271,34 @@ export function projectConfigText(
     const agent = merged.agents[name];
     if (agent === undefined) continue;
     lines.push(...agentTable(name, agent), "");
+  }
+  const hasArchitect =
+    Object.values(merged.agents).some(
+      (agent) => kindOf(agent.role, merged.roles) === "architect",
+    ) ||
+    merged.agents.architect !== undefined ||
+    (merged.roles.architect !== undefined && merged.roles.architect.kind !== "architect");
+  if (!hasArchitect) {
+    if (merged.roles.architect === undefined) {
+      lines.push(
+        "[roles.architect]",
+        'kind = "architect"',
+        `skills = ${tomlStringArray(roleAllowedSkills("coordinator", merged.roles))}`,
+        "",
+      );
+    }
+    lines.push(
+      ...agentTable("architect", {
+        name: "architect",
+        role: DEFAULT_ARCHITECT.role,
+        harness: DEFAULT_ARCHITECT.harness,
+        model: DEFAULT_ARCHITECT.model,
+        effort: DEFAULT_ARCHITECT.effort,
+        level: "senior",
+        instructions: [],
+      }),
+      "",
+    );
   }
   return `${lines.join("\n").trimEnd()}\n`;
 }

@@ -632,6 +632,14 @@ export const DEFAULT_AGENTS: Record<
   },
 };
 
+/** The architect a new Project gets (D-109): Claude Code, Opus, high effort. */
+export const DEFAULT_ARCHITECT = {
+  role: "architect",
+  harness: "claude-code",
+  model: "opus",
+  effort: "high",
+} as const;
+
 /** A config problem, always naming the file and, when known, the key. */
 export class ConfigError extends Error {
   readonly file: string;

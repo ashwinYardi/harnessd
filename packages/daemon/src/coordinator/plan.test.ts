@@ -66,9 +66,12 @@ function brief(fields: Record<string, unknown> = {}): Record<string, unknown> {
     goal: "Add the avatar field to the API.",
     doneWhen: [1],
     files: ["packages/daemon/src/api.ts"],
+    signatures: [],
     steps: ["Add the field."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The UI.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Daemon code: review and repo QA.",
     ...fields,
   };
@@ -156,9 +159,12 @@ test("parsePlanReply accepts a part with the fixed brief fields and a reason", (
         goal: "Add the avatar field to the API.",
         doneWhen: [1],
         files: ["packages/daemon/src/api.ts"],
+        signatures: [],
         steps: ["Add the field."],
+        tests: ["src/x.test.ts: it works: one case"],
         verify: [{ run: "pnpm test", expect: "passes" }],
         outOfScope: "The UI.",
+        doNotTouch: ["Other parts."],
         qa: "repo",
         review: "yes",
         scopeReason: "Daemon code: review and repo QA.",
@@ -366,9 +372,12 @@ test("checkPlan rejects an empty or blank brief field", () => {
     goal: "Add the field.",
     doneWhen: [1],
     files: ["src/a.ts"],
+    signatures: [],
     steps: ["Add the field."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The UI.",
+    doNotTouch: ["Other parts."],
     ...fields,
   });
   const cases: Array<[Partial<PlanPart>, RegExp]> = [
@@ -453,10 +462,13 @@ test("checkPlan requires repo QA for a custom builder role that owns a UI sub-ar
     size: "S",
     goal: "Update Team.",
     files: ["packages/ui/app/src/views/Team.tsx"],
+    signatures: [],
     steps: ["Update Team."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "pass" }],
     doneWhen: [],
     outOfScope: "API",
+    doNotTouch: ["Other parts."],
     scopeReason: "UI",
   };
   const errors = checkPlan(
@@ -696,9 +708,12 @@ test("a part may list backend and UI files; its role names where most work is (D
     goal: "Do the work.",
     doneWhen: [1],
     files: ["packages/daemon/src/a.ts"],
+    signatures: [],
     steps: ["Do it."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "Other parts.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Code: review and repo QA.",
     ...fields,
   });
@@ -1094,9 +1109,12 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
     goal: "Do the work.",
     doneWhen: [1],
     files: ["src/a.ts"],
+    signatures: [],
     steps: ["Do it."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The rest.",
+    doNotTouch: ["Other parts."],
     qa: "repo",
     scopeReason: "Code that needs a QA agent.",
   };
@@ -1175,8 +1193,13 @@ test("a malformed decision or call entry makes the reply invalid (D-044)", () =>
 
 test("buildPlanPrompt carries the brief fields, the rules, the issue and the context", () => {
   const prompt = buildPlanPrompt({
-    issue: issue(),
-    context: { spec: "THE SPEC", decisions: [{ name: "D-014", text: "Sizes." }] },
+    issue: issue({
+      description: "Uses D-014.\n\n**Done when**\n- [ ] Avatars show\n\n**Size**: M",
+    }),
+    context: {
+      spec: "THE SPEC",
+      decisions: [{ name: "D-014-limits.md", text: "# D-014 Limits\n\nStatus: accepted. Sizes." }],
+    },
     instructions: "Keep parts small.",
     calls: [{ question: "Where?", answer: "daemon", basis: "SPEC" }],
   });
@@ -1191,7 +1214,7 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
     "- [ ] Avatars show",
     "1. Where? → daemon",
     "THE SPEC",
-    "### D-014\nSizes.",
+    "### D-014-limits.md\n# D-014 Limits\n\nStatus: accepted. Sizes.",
   ]) {
     assert.ok(prompt.includes(text), text);
   }
@@ -1341,6 +1364,59 @@ test("planIssue runs the coordinator harness and returns the model plan", async 
   assert.equal(tasks[0]?.model, "opus");
   assert.equal(tasks[0]?.readOnly, true, "a coordinator run is read-only (D-059)");
   assert.deepEqual(plan.tokens, RUN_TOKENS);
+});
+
+function replanInput() {
+  const parsed = parsePlanReply(reply([brief(), brief({ title: "Second API", doneWhen: [1] })]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) throw new Error("could not parse the re-plan fixture");
+  return {
+    parts: parsed.parts,
+    replan: {
+      parts: parsed.parts,
+      index: 1,
+      reason: "the endpoint is gone",
+      partKey: "MET-9",
+    },
+  };
+}
+
+test("planIssue re-plan names the task plan-<partKey>", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(tasks[0]?.id, "plan-MET-9");
+});
+
+test("planIssue re-plan prompt has the Re-plan part section for the part index", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  const prompt = tasks[0]?.prompt ?? "";
+  assert.match(prompt, /## Re-plan part 2/);
+  assert.match(prompt, /the endpoint is gone/);
+  assert.match(prompt, /MET-9/);
+});
+
+test("planIssue re-plan retries a two-part reply with the shape error", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief(), brief()]), reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[1]?.id, "plan-MET-9-retry");
+  assert.match(tasks[1]?.prompt ?? "", /a re-plan reply has exactly one part, got 2/);
+});
+
+test("planIssue re-plan keeps the stored role of the fixed part", async () => {
+  const { replan } = replanInput();
+  const { adapter } = adapterReplying(reply([brief({ role: "frontend" })]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(result.parts.length, 1);
+  assert.equal(result.parts[0]?.role, "backend");
 });
 
 test("planIssue returns the turn count, and sums it over the retry", async () => {
@@ -1738,4 +1814,141 @@ test("a plan parses an owner gate and rejects malformed gates as shape errors", 
     assert.equal(rejected.rule, "shape");
     assert.match(rejected.error, /ownerGate/);
   }
+});
+
+test("parsePlanReply keeps signatures, tests and doNotTouch, and rejects non-arrays (D-109)", () => {
+  const parsed = parsePlanReply(
+    reply([
+      brief({
+        signatures: ["export function x(): void in src/a.ts"],
+        tests: ["src/a.test.ts: x: covers one case"],
+        doNotTouch: ["src/b.ts"],
+      }),
+    ]),
+  );
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(parsed.parts[0]?.signatures, ["export function x(): void in src/a.ts"]);
+    assert.deepEqual(parsed.parts[0]?.tests, ["src/a.test.ts: x: covers one case"]);
+    assert.deepEqual(parsed.parts[0]?.doNotTouch, ["src/b.ts"]);
+  }
+  for (const [key, bad] of [
+    ["signatures", "nope"],
+    ["tests", [3]],
+    ["doNotTouch", {}],
+  ] as const) {
+    const result = parsePlanReply(reply([brief({ [key]: bad })]));
+    assert.equal(result.ok, false, key);
+    if (!result.ok) assert.match(result.error, new RegExp(`${key}`));
+  }
+});
+
+test("checkPlan needs signatures, tests (except docs-only) and doNotTouch (D-109)", () => {
+  const missing = (fields: Record<string, unknown>) => {
+    const parsed = parsePlanReply(reply([brief(fields)]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? checkPlan(parsed.parts, issue()) : [];
+  };
+  const without = (key: string) => {
+    const raw = brief();
+    delete raw[key];
+    const parsed = parsePlanReply(reply([raw]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? checkPlan(parsed.parts, issue()) : [];
+  };
+  assert.match(
+    text(without("signatures")),
+    /parts\[0\]\.signatures: expected the functions and types/,
+  );
+  assert.match(text(missing({ signatures: [" "] })), /signatures\[0\]: expected one signature/);
+  assert.match(text(without("tests")), /parts\[0\]\.tests: expected at least one test/);
+  assert.match(text(missing({ tests: [] })), /parts\[0\]\.tests: expected at least one test/);
+  assert.match(text(missing({ tests: [" "] })), /tests\[0\]: expected a test file, name and cases/);
+  assert.match(text(without("doNotTouch")), /parts\[0\]\.doNotTouch: expected what/);
+  assert.match(text(missing({ doNotTouch: [] })), /parts\[0\]\.doNotTouch: expected what/);
+  assert.match(
+    text(missing({ doNotTouch: [" "] })),
+    /doNotTouch\[0\]: expected one file, function or behaviour/,
+  );
+  assert.deepEqual(missing({ files: ["docs/LOOP.md"], tests: [] }), []);
+  assert.match(PLAN_RULE_FIXES.empty_field, /signatures, steps, tests/);
+  assert.match(PLAN_RULE_FIXES.empty_field, /doNotTouch/);
+});
+
+test("the plan prompt and reply shape name signatures, tests and doNotTouch (D-109)", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: { spec: "", decisions: [] },
+  });
+  for (const key of ["signatures", "tests", "doNotTouch"]) {
+    assert.match(prompt, new RegExp(`"${key}"`), key);
+  }
+  assert.match(prompt, /exact build plan for a builder that makes no design choices/);
+  assert.match(prompt, /Do not touch|doNotTouch/);
+});
+
+test("the plan prompt asks each test entry for its inputs and expected value or error", () => {
+  const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
+  assert.ok(
+    prompt.includes('"tests": ["path/file.test.ts: test name: inputs → expected value or error"]'),
+  );
+  assert.match(
+    prompt,
+    /each test to write first: file, test name, the inputs and the expected value or error/,
+  );
+});
+
+test("the plan prompt inlines named records and indexes the rest", () => {
+  const records = [
+    { name: "D-049-brief.md", text: "# D-049 Brief\n\nStatus: accepted. Amends D-040." },
+    { name: "D-040-spend.md", text: "# D-040 Spend\n\nStatus: accepted." },
+    { name: "D-999-other.md", text: "# D-999 Other\n\nStatus: accepted." },
+  ];
+  const prompt = buildPlanPrompt({
+    issue: issue({
+      description: "Uses D-049.\n\n**Done when**\n- [ ] Avatars show\n\n**Size**: M",
+    }),
+    context: { spec: "THE SPEC", decisions: records },
+  });
+  assert.ok(
+    prompt.includes("### D-049-brief.md\n# D-049 Brief\n\nStatus: accepted. Amends D-040."),
+  );
+  assert.ok(prompt.includes("### D-040-spend.md\n# D-040 Spend\n\nStatus: accepted."));
+  assert.doesNotMatch(prompt, /### D-999-other\.md\n/);
+  assert.match(prompt, /D-999 Other — accepted — docs\/decisions\/D-999-other\.md/);
+  assert.match(prompt, /Read any other record by its path before you rely on it\./);
+});
+
+test("the plan prompt puts data first, rules after, and the reply shape last", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: {
+      spec: "THE SPEC",
+      decisions: [{ name: "D-014-limits.md", text: "# D-014 Limits\n\nStatus: accepted." }],
+      glossary: "**Pin**: a commit.",
+    },
+    calls: [{ question: "Where?", answer: "daemon", basis: "SPEC" }],
+    instructions: "THE INSTRUCTIONS",
+  });
+  assert.doesNotMatch(prompt, /You are the harnessd coordinator/);
+  const order = [
+    "## Spec (docs/SPEC.md)",
+    "## Decision index (docs/decisions/)",
+    "## Decision records (docs/decisions/)",
+    "## Glossary (GLOSSARY.md)",
+    "## Issue MET-40",
+    "## Calls from the grill",
+    "## Coordinator instructions",
+    "Plan the parts of this Linear issue",
+    "## Reply",
+  ].map((section) => prompt.indexOf(section));
+  assert.ok(
+    order.every((at) => at >= 0),
+    prompt,
+  );
+  assert.deepEqual(
+    order,
+    [...order].sort((a, b) => a - b),
+  );
+  assert.equal(prompt.trimEnd().endsWith("}"), true, "the reply shape is the last block");
 });

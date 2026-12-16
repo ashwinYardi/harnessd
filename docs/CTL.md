@@ -262,8 +262,8 @@ Exit 0 on the roles; exit 1 if the daemon is not running or the config is not va
 
 ## `role set <name> --kind <k> [--skill <s>]... [--area <glob>]... [--instructions <text>]`
 
-Adds a role or changes one. `--kind` is `builder`, `reviewer`, `qa`, `advisor` or
-`coordinator`. It is required for a new role; a changed role keeps its kind when omitted.
+Adds a role or changes one. `--kind` is `builder`, `reviewer`, `qa`, `advisor`, `architect`
+or `coordinator`. It is required for a new role; a changed role keeps its kind when omitted.
 
 - `--skill` sets one allowed pack skill. Repeat it for more than one. For an existing role
   it replaces the allowed set; a new role with no `--skill` gets the `backend` preset set.
@@ -330,7 +330,9 @@ ids (`changedStages` and `changed`).
 
 A stage is `{ "id", "kind", "role"?, "when", "pass", "maxRounds"?, "onFail" }`. The fixed
 ids and order are `grill`, `plan`, `build`, `review`, `qa`, `babysit`, `merge_gate`;
-`review` and `qa` are optional, the others are required. `when` is `always` or `scope`
+`review` and `qa` are optional, the others are required. The `grill` and `plan` stages keep
+kind `coordinator`, and their `role` may name a role of kind `architect` or `coordinator`
+(D-109); every other stage's `role` must match its kind. `when` is `always` or `scope`
 (only review and qa take `scope`); `maxRounds` is optional; `pass` and `onFail` take the
 fixed values for each stage. Section "Workflow versions" below lists the weakening rule.
 

@@ -20,9 +20,10 @@ import { AgentAvatar, AgentStateLamp, roleLabel } from "../agent-avatar.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Panel, PanelHead } from "./panel.tsx";
 
-/** The prototype's kind order: coordinator, builders, reviewer, QA, then advisors (D-075). */
+/** The prototype's kind order: coordinator, architect, builders, reviewer, QA, then advisors (D-075, D-109). */
 const STUDIO_KIND_ORDER: readonly RoleKind[] = [
   "coordinator",
+  "architect",
   "builder",
   "reviewer",
   "qa",
