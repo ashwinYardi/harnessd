@@ -86,8 +86,10 @@ const COLUMN_STATE: Record<ColumnId, HarnessdState> = {
 };
 
 /**
- * The Project's adopted Linear state names (MET-461), read once per Project. The columns keep
- * harnessd's names; a failed or missing read leaves them as they are.
+ * The Project's saved Linear state names (MET-461), read once per Project. The columns keep
+ * harnessd's names; a failed read or an answer with no states leaves them as they are. The
+ * saved map is the one the loop uses whatever `adopted` says, so a rate limit (D-094, D-098)
+ * still shows it (MET-1085).
  */
 function useLinearStates(project: string | undefined): LinearAdoption["states"] | undefined {
   const [states, setStates] = useState<LinearAdoption["states"]>();
@@ -96,7 +98,7 @@ function useLinearStates(project: string | undefined): LinearAdoption["states"] 
     if (project === undefined) return;
     let live = true;
     readLinearAdoption(project).then(
-      (a) => live && a.adopted && setStates(a.states),
+      (a) => live && a.states !== undefined && setStates(a.states),
       () => undefined,
     );
     return () => {

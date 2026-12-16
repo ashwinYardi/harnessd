@@ -311,3 +311,55 @@ test("saving the Project's key reads the mapping again and the card leaves its n
   expect(proposeButton()).toBeDefined();
   selectProject(undefined);
 });
+
+const NO_KEY = "no key is saved and LINEAR_API_KEY is not set";
+const chatLink = () => container?.querySelector<HTMLAnchorElement>("a[href*='coordinator']");
+
+test("with no key the card shows the daemon's reason and the fix, and Propose is disabled (MET-1085)", async () => {
+  adoption = { team_id: "ENG", adopted: false, reason: NO_KEY, keyMissing: true };
+  await render();
+  expect(text()).toContain(NO_KEY);
+  expect(text()).toContain("Save the Linear key on this page");
+  expect(text()).not.toContain("Waiting for your confirmation");
+  expect(chatLink()).toBeNull();
+  expect(text()).toContain("No key");
+  expect(proposeButton()).toBeDefined();
+  expect(proposeButton()?.hasAttribute("aria-keyshortcuts")).toBe(false);
+  expect(proposeButton()?.disabled).toBe(true);
+  await act(async () => proposeButton()?.click());
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true }));
+  });
+  await flush();
+  expect(calls).not.toContain("POST /api/projects/web/linear/propose");
+});
+
+test("the ordinary not-adopted reason keeps the waiting line, the chat link and Propose (MET-1085)", async () => {
+  adoption = { team_id: "ENG", adopted: false, reason: "Linear workspace not adopted yet" };
+  await render();
+  expect(text()).toContain("Waiting for your confirmation in the coordinator chat");
+  expect(chatLink()).not.toBeNull();
+  expect(proposeButton()?.disabled).toBe(false);
+});
+
+test("a rate-limit reason shows as the line and keeps the chat link (MET-1085)", async () => {
+  const limited = "Linear limited until 2026-12-16T10:00:00.000Z";
+  adoption = { team_id: "ENG", adopted: false, reason: limited };
+  await render();
+  expect(text()).toContain(limited);
+  expect(text()).not.toContain("Waiting for your confirmation");
+  expect(text()).not.toContain("Save the Linear key");
+  expect(text()).toContain("Not checked");
+  expect(chatLink()).not.toBeNull();
+  expect(proposeButton()?.disabled).toBe(false);
+});
+
+test.each([
+  ["an empty", ""],
+  ["a whitespace-only", "   "],
+])("%s project and milestone show None (MET-1085)", async (_, value) => {
+  adoption = { ...ADOPTED, project: value, milestone: value };
+  await render();
+  expect(text()).toMatch(/Project\s*None/);
+  expect(text()).toMatch(/Milestone\s*None/);
+});

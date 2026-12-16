@@ -272,6 +272,10 @@ export interface LinearAdoption {
   area_labels?: string[];
   adopted_at?: string;
   adopted: boolean;
+  /** Why the workspace is not adopted yet, as the daemon names it. */
+  reason?: string;
+  /** True when no Linear key resolves, so no proposal can run yet (MET-1085). */
+  keyMissing?: boolean;
 }
 
 export const readLinearAdoption = (project: string) =>

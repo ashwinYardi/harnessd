@@ -2162,6 +2162,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     );
   };
 
+  /** Whether a Linear key resolves for the Project, by the same chain as linearKeyFor. */
+  const linearKeyResolves = async (unit: Unit): Promise<boolean> => {
+    try {
+      await linearKeyFor(unit);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError) return false;
+      throw error;
+    }
+  };
+
   /** A fresh Linear client for the survey and adopt routes, through the injected fetch. */
   const surveyClient = async (unit: Unit): Promise<LinearClient> => {
     const key = await linearKeyFor(unit);
@@ -2377,10 +2388,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           connectionsOnly: ["linear"],
         });
         const check = checks.find((candidate) => candidate.id === "linear.adopted");
+        const keyCheck = checks.find((candidate) => candidate.id === "linear.key");
+        // D-023, MET-1085: a linear.adopted that only waits on linear.key says "not checked".
+        // The answer names the key's own detail, and keyMissing when no key resolves at all.
+        const waitsOnKey =
+          check !== undefined &&
+          check.state !== "ok" &&
+          check.detail === "not checked" &&
+          keyCheck !== undefined &&
+          keyCheck.state !== "ok";
+        const keyMissing = waitsOnKey && !(await linearKeyResolves(unit));
         return {
           ...linearAdoptionView(merged.linear),
           adopted: check?.state === "ok",
-          ...(check === undefined || check.state === "ok" ? {} : { reason: check.detail }),
+          ...(check === undefined || check.state === "ok"
+            ? {}
+            : { reason: waitsOnKey ? keyCheck.detail : check.detail }),
+          ...(keyMissing ? { keyMissing: true } : {}),
         };
       },
     },

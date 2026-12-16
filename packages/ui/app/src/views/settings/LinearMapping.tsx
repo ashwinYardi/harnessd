@@ -2,12 +2,20 @@
 // Connections. The coordinator owns the mapping, so the card has no editor: it shows the
 // team, the Linear project and milestone, each harnessd state with its Linear state, the area
 // labels and the adopted time. A mapping the owner has not confirmed points to the chat.
+// With no Linear key the card names the daemon's reason and the fix, and Propose stays
+// disabled; another reason (a rate limit) shows as the line and keeps the chat (MET-1085).
 // Propose again (key R) reruns the coordinator's survey turn; a 409 means a turn runs.
 // Each field carries its value source; the mapping is the Project layer's (D-098, MET-1037).
 // The key follows the shell's rules (review R1): never while typing, with a dialog or the
 // palette open, with a modifier, or as the second key of a G chord (G then P is the switcher).
 
-import { ArrowRightIcon, MessagesSquareIcon, RotateCwIcon } from "lucide-react";
+import {
+  ArrowRightIcon,
+  CircleAlertIcon,
+  KeyRoundIcon,
+  MessagesSquareIcon,
+  RotateCwIcon,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../../api.ts";
 import { Badge } from "../../components/ui/badge.tsx";
@@ -51,6 +59,16 @@ export function linearStateFor(
   if (!mapped || mapped.toLowerCase() === NAME[state].toLowerCase()) return undefined;
   return mapped;
 }
+
+/** The daemon's reason for a mapping that only waits on the owner's confirmation. */
+const NOT_ADOPTED = "Linear workspace not adopted yet";
+
+/** A Linear project or milestone that names nothing: missing, empty or only spaces. */
+const blank = (value: string | undefined) => value === undefined || value.trim() === "";
+
+/** True when the daemon's reason only says the owner has not confirmed yet. */
+const waitsOnOwner = (reason: string | undefined) =>
+  blank(reason) || reason?.trim() === NOT_ADOPTED;
 
 export const BUSY = "The coordinator is busy; try again when its turn ends.";
 const PROPOSE_KEY = "R";
@@ -158,7 +176,9 @@ export function LinearMapping({ project }: { project: string }) {
   const [busy, setBusy] = useState<string>();
   const inFlight = useRef(false);
   const ready = useRef(false);
-  ready.current = load.status === "ready" || load.status === "error";
+  // No key resolves (MET-1085): the coordinator cannot survey, so Propose and R do nothing.
+  const keyMissing = load.status === "ready" && load.data.keyMissing === true;
+  ready.current = (load.status === "ready" || load.status === "error") && !keyMissing;
 
   const proposeAgain = useCallback(async () => {
     if (inFlight.current) return;
@@ -214,8 +234,12 @@ export function LinearMapping({ project }: { project: string }) {
             {load.status === "ready" &&
               (adopted ? (
                 <Badge variant="success">Adopted</Badge>
+              ) : keyMissing ? (
+                <Badge variant="warning">No key</Badge>
               ) : (
-                <Badge variant="warning">Not confirmed</Badge>
+                <Badge variant="warning">
+                  {waitsOnOwner(load.data.reason) ? "Not confirmed" : "Not checked"}
+                </Badge>
               ))}
           </CardTitle>
           <p className="text-pretty text-muted-foreground text-sm">
@@ -224,16 +248,16 @@ export function LinearMapping({ project }: { project: string }) {
         </div>
         {canPropose && (
           <Button
-            aria-keyshortcuts={PROPOSE_KEY}
-            disabled={proposing}
+            aria-keyshortcuts={keyMissing ? undefined : PROPOSE_KEY}
+            disabled={proposing || keyMissing}
             onClick={() => void proposeAgain()}
             size="sm"
-            title={`Propose again (${PROPOSE_KEY})`}
+            title={keyMissing ? "Save the Linear key first" : `Propose again (${PROPOSE_KEY})`}
             variant="outline"
           >
             {proposing ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
             Propose again
-            <Kbd aria-hidden="true">{PROPOSE_KEY}</Kbd>
+            {!keyMissing && <Kbd aria-hidden="true">{PROPOSE_KEY}</Kbd>}
           </Button>
         )}
       </CardHeader>
@@ -263,20 +287,57 @@ export function LinearMapping({ project }: { project: string }) {
           </p>
         )}
         {load.status === "ready" && !load.data.adopted && (
-          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
-            <span>Waiting for your confirmation in the coordinator chat.</span>
-            <a
-              className="inline-flex items-center gap-1.5 rounded-sm font-medium text-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              href={chat}
-            >
-              <MessagesSquareIcon aria-hidden="true" className="size-4" />
-              Open the chat
-            </a>
-          </p>
+          <NotAdopted chat={chat} data={load.data} />
         )}
         {load.status === "ready" && load.data.adopted && <Mapping data={load.data} />}
       </CardContent>
     </Card>
+  );
+}
+
+const chatLinkClass =
+  "inline-flex items-center gap-1.5 rounded-sm font-medium text-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+/**
+ * A mapping the owner has not confirmed. With no key it names the daemon's reason and the
+ * fix, without the chat; another reason replaces the waiting line and keeps the chat.
+ */
+function NotAdopted({ data, chat }: { data: LinearAdoption; chat: string }) {
+  if (data.keyMissing === true) {
+    return (
+      <div className="grid gap-1 py-2 text-sm" data-slot="mapping-no-key">
+        <p className="flex items-start gap-2">
+          <KeyRoundIcon
+            aria-hidden="true"
+            className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="text-pretty">{data.reason}</span>
+        </p>
+        <p className="text-pretty pl-6 text-muted-foreground">
+          Save the Linear key on this page, and the coordinator proposes a mapping in the chat.
+        </p>
+      </div>
+    );
+  }
+  const reason = data.reason?.trim();
+  return (
+    <p className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+      {waitsOnOwner(reason) ? (
+        <span>Waiting for your confirmation in the coordinator chat.</span>
+      ) : (
+        <span className="flex items-start gap-2">
+          <CircleAlertIcon
+            aria-hidden="true"
+            className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="text-pretty">{reason}</span>
+        </span>
+      )}
+      <a className={chatLinkClass} href={chat}>
+        <MessagesSquareIcon aria-hidden="true" className="size-4" />
+        Open the chat
+      </a>
+    </p>
   );
 }
 
@@ -289,10 +350,10 @@ function Mapping({ data }: { data: LinearAdoption }) {
           <span className="font-mono">{data.team_id}</span>
         </Fact>
         <Fact field="linear.project" term="Project">
-          {data.project ?? <None />}
+          {blank(data.project) ? <None /> : data.project}
         </Fact>
         <Fact field="linear.milestone" term="Milestone">
-          {data.milestone ?? <None />}
+          {blank(data.milestone) ? <None /> : data.milestone}
         </Fact>
         <Fact field="linear.area_labels" term="Area labels">
           {labels.length === 0 ? (
