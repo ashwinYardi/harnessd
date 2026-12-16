@@ -13,8 +13,8 @@ import { BABYSIT_MAX_FIXES } from "./babysit.ts";
 
 /** Default failed build attempts before Needs input (D-014, same as MAX_RUN_ATTEMPTS). */
 export const DEFAULT_BUILD_MAX_ROUNDS = 2;
-/** Default QA failures before Needs input when the config key is absent. */
-export const DEFAULT_QA_MAX_FAILURES = 2;
+/** Default QA failure rounds before Needs input when the stage sets no maxRounds (D-108). */
+export const QA_MAX_ROUNDS = 4;
 
 /** Explicit stage roles, by stage. Undefined keeps the preset/kind pick. */
 export interface WorkflowRoles {
@@ -41,7 +41,7 @@ export interface ResolvedWorkflow {
   roles: WorkflowRoles;
   /** Build run attempts before Needs input. */
   buildMaxRounds: number;
-  /** QA failures before Needs input; the stage maxRounds wins over the config key. */
+  /** QA failure rounds before Needs input; the stage maxRounds wins (D-108). */
   qaMaxRounds: number;
   /** Babysit fixes per part before Needs input. */
   babysitMaxRounds: number;
@@ -50,8 +50,6 @@ export interface ResolvedWorkflow {
 export interface ResolveWorkflowOptions {
   /** The workflow version number; default 1. */
   version?: number;
-  /** The config key `limits.qa_max_failures`, used when the qa stage sets no maxRounds. */
-  qaMaxFailures?: number;
 }
 
 function stageOf(stages: readonly WorkflowStage[], id: WorkflowStageId): WorkflowStage | undefined {
@@ -92,7 +90,7 @@ export function resolveWorkflow(
     mergeGatePass: mergeGate?.pass === "human" ? "human" : "auto",
     roles,
     buildMaxRounds: build?.maxRounds ?? DEFAULT_BUILD_MAX_ROUNDS,
-    qaMaxRounds: qa?.maxRounds ?? options.qaMaxFailures ?? DEFAULT_QA_MAX_FAILURES,
+    qaMaxRounds: qa?.maxRounds ?? QA_MAX_ROUNDS,
     babysitMaxRounds: babysit?.maxRounds ?? BABYSIT_MAX_FIXES,
   };
 }

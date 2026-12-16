@@ -1753,7 +1753,7 @@ test("an equal sortOrder falls back to priority", async () => {
   assert.equal(older.state, "Ready");
 });
 
-test("a split parent in Needs input holds its slot: no grill, no part and one wait line (D-057)", async () => {
+test("a split parent in Needs input gives its slot back, then B grills and dispatches (D-108)", async () => {
   const config = mergeLayers([
     {
       scope: "repo",
@@ -1773,8 +1773,8 @@ test("a split parent in Needs input holds its slot: no grill, no part and one wa
   const b = linear.add({ title: "B", labels: ["ui"], description: BODY("S") });
   const adapter = fakeAdapter({
     plans: {
-      [a.key]: plan(["backend", "S", "A API"]),
-      [b.key]: plan(["backend", "S", "B API"]),
+      [a.key]: planWithFiles(["backend", "S", "A API", ["src/a.ts"]]),
+      [b.key]: planWithFiles(["backend", "S", "B API", ["src/b.ts"]]),
     },
   });
   // A is already at its token budget: the first part dispatch parks A after its split (D-043).
@@ -1792,41 +1792,39 @@ test("a split parent in Needs input holds its slot: no grill, no part and one wa
   assert.equal(a.state, "Needs input", "the token budget parked A after its split");
   assert.deepEqual(grilled(t), [a.key]);
   assert.deepEqual(t.loop.snapshot().runs, [], "the part did not start");
-  const runsAfterEscalation = t.adapter.runs().length;
 
-  const waitLine = `${b.key} waits, ${a.key} needs input`;
-  const waitLines = () => t.logs.filter((line) => line === waitLine);
-  for (let i = 0; i < 3; i++) await t.loop.tick();
-
-  assert.deepEqual(grilled(t), [a.key], "B never grills while A holds the slot");
-  assert.equal(b.state, "Ready", "B stays Ready with no split");
-  assert.deepEqual(t.linear.children(b), []);
-  assert.equal(waitLines().length, 1, "B logs the Needs-input wait once");
+  // The next tick releases A's slot, so B grills and dispatches.
+  const second = await t.loop.tick();
+  const bPart = t.linear.children(b).find((child) => roleOf(child) === "backend");
+  assert.ok(bPart);
+  assert.ok(
+    t.logs.includes(`${a.key} gives back its parent slot: needs input`),
+    "A releases its slot when it is in Needs input",
+  );
+  assert.deepEqual(grilled(t), [a.key, b.key], "B grills now that A holds no slot");
+  assert.ok(second.dispatched.includes(bPart.key), "B's part starts");
+  assert.equal(store.state.parentSlots?.[a.id], undefined);
+  assert.equal(store.state.parentSlots?.[b.id]?.key, b.key);
   assert.equal(part.state, "Ready", "A's part keeps its place, with no move");
   assert.equal(qa.state, "Ready", "its QA keeps its place too");
-  assert.equal(
-    t.linear.comments.filter((c) => c.key === part.key).length,
-    0,
-    "no comment on the waiting part",
+  assert.ok(
+    t.logs.includes(`${part.key} waits, ${a.key} needs input`),
+    "A's part names the Needs-input wait",
   );
-  assert.equal(t.adapter.runs().length, runsAfterEscalation, "no part or QA run starts");
 
-  // The owner moves A on. Its part resumes, and B still waits because A holds the only slot.
+  // A is back: it waits for B's slot, and its part names the holder.
   a.state = "In Progress";
-  const flightLine = `${b.key} waits, ${a.key} is in flight`;
-  const flightLinesBefore = t.logs.filter((line) => line === flightLine).length;
   const resumed = await t.loop.tick();
-  assert.deepEqual(resumed.dispatched, [part.key]);
-  assert.equal(part.state, "In Progress");
-  assert.deepEqual(grilled(t), [a.key], "A still holds the slot");
-  assert.equal(
-    t.logs.filter((line) => line === flightLine).length,
-    flightLinesBefore + 1,
-    "the wait line logs once more when the holder leaves Needs input",
+  assert.equal(resumed.dispatched.includes(part.key), false, "A holds no slot while B does");
+  assert.ok(
+    t.logs.includes(`${part.key} waits, ${b.key} is in flight`),
+    "A's part names B as the holder",
   );
+  assert.equal(store.state.parentSlots?.[b.id]?.key, b.key);
+  assert.equal(store.state.parentSlots?.[a.id], undefined);
 });
 
-test("a split parent in Needs input releases its slot once it is Done or Canceled", async () => {
+test("a split parent in Needs input holds no slot, and Done or Canceled records drop", async () => {
   const config = mergeLayers([
     {
       scope: "repo",
@@ -1846,7 +1844,13 @@ test("a split parent in Needs input releases its slot once it is Done or Cancele
   const next = linear.add({ title: "Next", labels: ["ui"], description: BODY("S") });
   const state = emptyLoopState();
   state.splits = {
-    [parked.id]: { key: parked.key, parts: [], qa: "qa-1", at: "2026-11-24T10:00:00.000Z" },
+    [parked.id]: {
+      key: parked.key,
+      parts: [],
+      qa: "qa-1",
+      files: ["src/parked.ts"],
+      at: "2026-11-24T10:00:00.000Z",
+    },
     [done.id]: { key: done.key, parts: [], qa: "qa-2", at: "2026-11-23T10:00:00.000Z" },
     [canceled.id]: { key: canceled.key, parts: [], qa: "qa-3", at: "2026-11-22T10:00:00.000Z" },
   };
@@ -1854,24 +1858,15 @@ test("a split parent in Needs input releases its slot once it is Done or Cancele
   const adapter = fakeAdapter({ plans: { [next.key]: plan(["backend", "S", "Next API"]) } });
   const t = setup({ config, linear, adapter, store });
 
-  await t.loop.tick();
-
-  assert.deepEqual(grilled(t), [], "the Needs-input parent holds the only slot");
-  assert.equal(next.state, "Ready");
-  assert.ok(
-    t.logs.includes(`${next.key} waits, ${parked.key} needs input`),
-    "the wait line names the parked holder",
-  );
-  assert.equal(store.state.splits?.[done.id], undefined, "a Done parent holds no slot");
-  assert.equal(store.state.splits?.[canceled.id], undefined, "a Canceled parent holds no slot");
-
-  parked.state = "Done";
   const report = await t.loop.tick();
 
-  assert.equal(store.state.splits?.[parked.id], undefined, "its record is dropped at Done");
-  assert.deepEqual(report.split, [next.key]);
-  assert.deepEqual(grilled(t), [next.key], "the slot goes to the next parent");
+  assert.deepEqual(report.split, [next.key], "the Needs-input parent holds no slot");
+  assert.deepEqual(grilled(t), [next.key]);
   assert.equal(next.state, "In Progress");
+  assert.equal(store.state.splits?.[done.id], undefined, "a Done parent holds no slot");
+  assert.equal(store.state.splits?.[canceled.id], undefined, "a Canceled parent holds no slot");
+  assert.equal(store.state.parentSlots?.[parked.id], undefined);
+  assert.equal(store.state.parentSlots?.[next.id]?.key, next.key);
 });
 
 test("a waiting parent logs one wait line, and again only when the in-flight set changes", async () => {
@@ -1913,7 +1908,7 @@ test("a waiting parent logs one wait line, and again only when the in-flight set
   ]);
 });
 
-test("the wait line names Needs-input holders, joins two, and mixes them with in flight", async () => {
+test("a Needs-input holder gives its slot back, and the next parent takes it (D-108)", async () => {
   const config = mergeLayers([
     {
       scope: "repo",
@@ -1930,6 +1925,7 @@ test("the wait line names Needs-input holders, joins two, and mixes them with in
     plans: {
       "MET-100": planWithFiles(["backend", "S", "API", ["src/a.ts"]]),
       "MET-101": planWithFiles(["backend", "S", "API too", ["src/b.ts"]]),
+      "MET-102": planWithFiles(["backend", "S", "API three", ["src/c.ts"]]),
     },
   });
   const t = setup({ config, adapter });
@@ -1941,24 +1937,69 @@ test("the wait line names Needs-input holders, joins two, and mixes them with in
 
   await t.loop.tick();
   assert.deepEqual(waitLines(), [`${third.key} waits, ${first.key}, ${second.key} are in flight`]);
+  assert.equal(t.memory.state.parentSlots?.[first.id]?.key, first.key);
+  assert.equal(t.memory.state.parentSlots?.[second.id]?.key, second.key);
 
-  // One holder parks: the same set now reads differently, so it logs once more.
+  // One holder parks: it gives its slot back, so the third parent grills.
   second.state = "Needs input";
-  await t.loop.tick();
-  assert.deepEqual(waitLines().slice(1), [
-    `${third.key} waits, ${second.key} needs input, ${first.key} is in flight`,
-  ]);
-  await t.loop.tick();
-  assert.equal(waitLines().length, 2, "a tick with the same set logs nothing");
+  const report = await t.loop.tick();
+  assert.ok(t.logs.includes(`${second.key} gives back its parent slot: needs input`));
+  assert.deepEqual(report.split, [third.key]);
+  assert.equal(t.memory.state.parentSlots?.[second.id], undefined);
+  assert.equal(t.memory.state.parentSlots?.[third.id]?.key, third.key);
+  assert.equal(waitLines().length, 1, "the third parent no longer waits");
+});
 
-  // Two holders park: the keys join and the line says "need input".
-  first.state = "Needs input";
-  await t.loop.tick();
-  assert.deepEqual(waitLines().slice(2), [
-    `${third.key} waits, ${first.key}, ${second.key} need input`,
+test("an old state with no parentSlots fills the slots by split time and saves them (D-108)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
   ]);
+  const linear = new FakeLinear();
+  const first = linear.add({ title: "First", state: "In Progress" });
+  const second = linear.add({ title: "Second", state: "In Progress" });
+  const firstPart = linear.add({ title: "First part", parentId: first.id, state: "In Progress" });
+  const secondPart = linear.add({
+    title: "Second part",
+    parentId: second.id,
+    state: "In Progress",
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [first.id]: {
+      key: first.key,
+      parts: [firstPart.id],
+      files: ["src/a.ts"],
+      at: "2026-12-01T10:00:00.000Z",
+    },
+    [second.id]: {
+      key: second.key,
+      parts: [secondPart.id],
+      files: ["src/b.ts"],
+      at: "2026-12-01T11:00:00.000Z",
+    },
+  };
+  const store = memoryStore(state);
+  const t = setup({ config, linear, store });
+
   await t.loop.tick();
-  assert.equal(waitLines().length, 3, "no line per tick");
+
+  assert.ok(t.logs.includes(`${first.key} takes a parent slot`));
+  assert.ok(t.logs.includes(`${second.key} takes a parent slot`));
+  const saved = store.state.parentSlots;
+  assert.ok(saved !== undefined, "parentSlots is saved");
+  assert.equal(saved[first.id]?.key, first.key);
+  assert.equal(saved[second.id]?.key, second.key);
+  assert.equal(typeof saved[first.id]?.at, "string");
+  assert.equal(typeof saved[second.id]?.at, "string");
 });
 
 test("only the oldest split records are admitted; a part of the others logs the wait line", async () => {
@@ -1993,12 +2034,14 @@ test("only the oldest split records are admitted; a part of the others logs the 
       key: older.key,
       parts: [olderPart.id],
       qa: "qa-old",
+      files: ["src/a.ts"],
       at: "2026-11-23T10:00:00.000Z",
     },
     [newer.id]: {
       key: newer.key,
       parts: [newerPart.id],
       qa: "qa-new",
+      files: ["src/b.ts"],
       at: "2026-11-23T11:00:00.000Z",
     },
   };
@@ -2044,7 +2087,7 @@ test("two parents with disjoint files both dispatch their parts (D-096)", async 
   assert.deepEqual(t.memory.state.splits?.[second.id]?.files, ["src/b.ts"]);
 });
 
-test("two parents that share a file do not both dispatch, and the later logs one wait line (D-096)", async () => {
+test("two parents that share a file do not both dispatch; a disjoint Ready parent grills next tick (D-096, D-108)", async () => {
   const config = mergeLayers([
     {
       scope: "repo",
@@ -2061,11 +2104,13 @@ test("two parents that share a file do not both dispatch, and the later logs one
     plans: {
       "MET-100": planWithFiles(["backend", "S", "A API", ["src/shared.ts"]]),
       "MET-101": planWithFiles(["backend", "S", "B API", ["src/shared.ts"]]),
+      "MET-102": planWithFiles(["backend", "S", "C API", ["src/c.ts"]]),
     },
   });
   const t = setup({ config, adapter });
   const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
   const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+  const third = t.linear.add({ title: "Third", labels: ["ui"], description: BODY("S") });
 
   const report = await t.loop.tick();
   const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
@@ -2075,9 +2120,20 @@ test("two parents that share a file do not both dispatch, and the later logs one
   assert.equal(secondPart.state, "Ready", "the later parent's part waits");
   const line = `${second.key} waits, overlaps ${first.key} on src/shared.ts`;
   assert.ok(t.logs.includes(line), `waits with the overlap: ${line}`);
+  assert.ok(
+    t.logs.includes(
+      `${secondPart.key} waits, ${second.key} overlaps ${first.key} on src/shared.ts`,
+    ),
+    "the part names the parent it overlaps",
+  );
+  assert.equal(third.state, "Ready", "the third parent waits for the next tick");
 
   await t.loop.tick();
   assert.equal(t.logs.filter((log) => log === line).length, 1, "the same overlap logs once");
+  const thirdPart = t.linear.children(third).find((child) => roleOf(child) === "backend");
+  assert.ok(thirdPart);
+  assert.equal(third.state, "In Progress");
+  assert.equal(thirdPart.state, "In Progress", "the third parent grills and dispatches");
 });
 
 test("a folder or glob entry that holds a path counts as an overlap (D-096)", async () => {
@@ -4361,7 +4417,7 @@ test("per-part QA reviews only the split record's parts, not an older marked chi
   );
 });
 
-test("a failed QA sends the part back with the review; the second failure escalates once", async () => {
+test("a failed QA sends the part back; a stalled second failure escalates once (D-108)", async () => {
   const t = setup();
   const { parent, backend, qa } = qaFixture(t);
   t.gh.open(backend.key, 7);
@@ -4425,14 +4481,17 @@ test("a failed QA sends the part back with the review; the second failure escala
   t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(false, true));
   await t.loop.idle();
   assert.equal(t.gh.reviews[1]?.event, "REQUEST_CHANGES");
-  assert.match(t.gh.reviews[1]?.body ?? "", /round 2 of 2/);
+  assert.match(t.gh.reviews[1]?.body ?? "", /round 2 of 4/);
   assert.equal(qa.state, "Needs input");
   assert.equal(parent.state, "Needs input");
   assert.equal(backend.state, "In Review", "not sent back a second time");
   assert.equal(t.linear.comments.filter((c) => c.key === parent.key).length, 1);
-  assert.match(t.linear.comments.at(-1)?.body ?? "", /QA failed twice for MET-100/);
+  assert.match(
+    t.linear.comments.at(-1)?.body ?? "",
+    /QA made no progress for MET-100: 1 failing cases after 1 the round before, so this needs a human \(D-108\)/,
+  );
   assert.deepEqual(t.pings, [
-    `${parent.key} needs input (QA failed twice): ${qa.key} could not approve ${backend.key} PR #7 https://github.test/o/r/pull/7 https://linear.test/${parent.key}`,
+    `${parent.key} needs input (QA stalled at 1 failing cases): ${qa.key} could not approve ${backend.key} PR #7 https://github.test/o/r/pull/7 https://linear.test/${parent.key}`,
   ]);
 
   const runs = t.adapter.runs().length;
@@ -4470,11 +4529,11 @@ test("a QA request_changes round sends the part back to its builder and starts n
   await t.loop.pause();
 });
 
-test("a QA failure at qa_max_failures starts no builder or coordinator run", async () => {
+test("a QA failure at the default cap starts no builder or coordinator run", async () => {
   const t = setup();
   const { parent, backend, qa } = qaFixture(t);
-  // One more failure reaches the default limit of 2 (D-014).
-  t.memory.state.qaFailures[parent.id] = 1;
+  // One more failure reaches the default cap of 4 (D-108).
+  t.memory.state.qaFailures[parent.id] = 3;
   t.gh.open(backend.key, 7);
 
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
@@ -4892,7 +4951,7 @@ test("a junior part picks a free junior agent on its role over the role-named se
   await t.loop.pause();
 });
 
-test("a junior part falls back to a free senior agent with one log line (MET-1075)", async () => {
+test("a junior part falls back to a senior agent with one log line (D-108)", async () => {
   const config = levelConfig({ backend: { role: "backend", level: "senior" } });
   const adapter = fakeAdapter();
   const t = setup({ config, adapter });
@@ -4901,7 +4960,7 @@ test("a junior part falls back to a free senior agent with one log line (MET-107
 
   assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
   assert.equal(t.memory.state.inFlight[0]?.agent, "backend");
-  const line = `${part.key}: no free junior backend agent, running junior part on senior agent backend`;
+  const line = `${part.key}: no junior backend agent, running junior part on senior agent backend`;
   assert.equal(t.logs.filter((entry) => entry === line).length, 1);
   await t.loop.pause();
 });
@@ -4929,7 +4988,7 @@ test("a senior part never runs on a junior agent and waits with one line (MET-10
   }
 });
 
-test("a part waits in Ready when every agent on its role is busy, once per change (MET-1075)", async () => {
+test("two parts of one role run at once on one agent (D-108)", async () => {
   const config = levelConfig(
     { backend: { role: "backend", level: "senior" } },
     { max_concurrent: 2 },
@@ -4940,31 +4999,20 @@ test("a part waits in Ready when every agent on its role is busy, once per chang
   const first = levelPart(t, parent.id, "First");
   const second = levelPart(t, parent.id, "Second");
 
-  assert.deepEqual((await t.loop.tick()).dispatched, [first.key]);
-  assert.equal(second.state, "Ready");
-  const line = `${second.key} waits, no free senior backend agent (backend busy)`;
-  assert.equal(t.logs.filter((entry) => entry === line).length, 1);
-  assert.equal(t.loop.running().length, 1);
-
-  assert.deepEqual((await t.loop.tick()).dispatched, []);
-  assert.equal(t.logs.filter((entry) => entry === line).length, 1, "the same wait logs once");
-  assert.equal(second.state, "Ready");
+  assert.deepEqual((await t.loop.tick()).dispatched, [first.key, second.key]);
+  assert.equal(t.loop.running().length, 2);
+  for (const part of [first, second]) {
+    assert.equal(part.state, "In Progress");
+    assert.equal(
+      t.memory.state.inFlight.find((entry) => entry.issueId === part.id)?.agent,
+      "backend",
+    );
+  }
   assert.equal(
-    t.linear.moves.some((move) => move.key === second.key),
+    t.logs.some((line) => line.includes("waits, no ")),
     false,
-    "a waiting part does not move",
+    "no agent wait line",
   );
-  assert.equal(
-    t.linear.comments.some((comment) => comment.key === second.key),
-    false,
-    "a waiting part gets no comment",
-  );
-  assert.deepEqual(t.memory.state.attempts, {});
-
-  t.adapter.pending[0]?.finish("ok");
-  await t.loop.idle();
-  assert.deepEqual((await t.loop.tick()).dispatched, [second.key]);
-  assert.equal(t.memory.state.inFlight[0]?.agent, "backend");
   await t.loop.pause();
 });
 
@@ -4986,7 +5034,7 @@ test("a send-back resumes the same agent even when another is named after the ro
   await t.loop.pause();
 });
 
-test("a send-back starts cold on another free agent when its own agent is busy (MET-1075)", async () => {
+test("a send-back resumes its agent while that agent runs another part (D-108)", async () => {
   const linear = new FakeLinear();
   const parent = linear.add({ title: "P", state: "In Progress" });
   const busy = linear.add({
@@ -5020,11 +5068,10 @@ test("a send-back starts cold on another free agent when its own agent is busy (
   assert.deepEqual(report.dispatched, [busy.key, sentBack.key]);
   const inflight = store.state.inFlight;
   assert.equal(inflight.find((entry) => entry.issueKey === busy.key)?.agent, "backend");
-  assert.equal(inflight.find((entry) => entry.issueKey === sentBack.key)?.agent, "backend-2");
+  assert.equal(inflight.find((entry) => entry.issueKey === sentBack.key)?.agent, "backend");
   const fix = t.adapter.runs().at(-1);
-  assert.equal(fix?.resumeSessionId, undefined);
-  assert.match(fix?.prompt ?? "", /## QA requested changes/);
-  assert.ok(t.logs.includes(`${sentBack.key}: cold run (agent backend busy)`));
+  assert.equal(fix?.resumeSessionId, "sess-a");
+  assert.match(fix?.prompt ?? "", /## QA send-back/);
   await t.loop.pause();
 });
 
@@ -5083,7 +5130,7 @@ test("a junior send-back stays junior until its run fails and counts an attempt 
   await t.loop.pause();
 });
 
-test("two reviews run at once on two free reviewer agents (MET-1075)", async () => {
+test("two reviews run at once on the first reviewer agent (D-108)", async () => {
   const config = levelConfig(
     {
       reviewer: { role: "reviewer", level: "senior" },
@@ -5150,7 +5197,7 @@ test("two reviews run at once on two free reviewer agents (MET-1075)", async () 
   assert.equal(t.loop.running().length, 2);
   assert.deepEqual(store.state.inFlight.map((entry) => entry.agent).sort(), [
     "reviewer",
-    "reviewer-2",
+    "reviewer",
   ]);
   assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 2);
 
@@ -5160,7 +5207,7 @@ test("two reviews run at once on two free reviewer agents (MET-1075)", async () 
   await t.loop.idle();
 });
 
-test("two QA rounds run at once on two free QA agents (MET-1075)", async () => {
+test("two QA rounds run at once on the first QA agent (D-108)", async () => {
   const config = levelConfig(
     { qa: { role: "qa" }, "qa-2": { role: "qa", level: "junior" } },
     { max_concurrent: 2, max_parents: 2, max_runs: 2 },
@@ -5192,7 +5239,7 @@ test("two QA rounds run at once on two free QA agents (MET-1075)", async () => {
   assert.deepEqual(report.dispatched, [first.qa.key, second.qa.key]);
   assert.deepEqual(
     t.memory.state.inFlight.map((entry) => entry.agent),
-    ["qa", "qa-2"],
+    ["qa", "qa"],
   );
   await settle();
   for (const run of t.adapter.pending) run.finish("ok", undefined, verdict(true, true));
@@ -9725,7 +9772,7 @@ test("the start line names the harness, model and effort the task passes, or def
   // The main agent sets a model but no effort: effort reads default.
   assert.equal(claude.runs()[0]?.effort, undefined);
   assert.ok(
-    t.logs.includes(`${b.key}: backend-2 started on Claude Code, opus, default (S, 30 min)`),
+    t.logs.includes(`${b.key}: backend started on Claude Code, opus, default (S, 30 min)`),
     t.logs.join("\n"),
   );
   codex.pending[0]?.finish("ok");

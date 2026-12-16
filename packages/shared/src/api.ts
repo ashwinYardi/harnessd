@@ -707,6 +707,10 @@ export type CoordinatorState = CoordinatorStateView;
 
 export type StudioStop = "plan" | "build" | "review" | "qa" | "merged";
 
+export type StudioWait =
+  | { kind: "overlap"; with: string; file: string }
+  | { kind: "slot"; holders: string[] };
+
 export interface StudioLane {
   key: string;
   title: string;
@@ -715,6 +719,8 @@ export interface StudioLane {
   needsInput: boolean;
   blocked: boolean;
   hold?: { kind: "harness" | "backoff"; until?: string };
+  /** Why the lane waits for a parent slot now, when it has no agent and no hold (MET-1083). */
+  wait?: StudioWait;
   /** The first recorded entry into each stop, as ISO timestamps. */
   stops: Partial<Record<StudioStop, string>>;
   /** Admission time as an ISO timestamp. */

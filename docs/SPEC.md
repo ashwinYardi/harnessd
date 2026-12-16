@@ -49,11 +49,11 @@ A PR auto-merges when **all** of these hold: CI is green, the reviewer approves 
 ## Limits (D-014, D-040, D-043, D-050, D-092)
 - Per-task token and time budget by size: S 30 min, M 2 h, L must be split.
 - Per-issue token budget by size: weighted tokens S 3M, M 6M (D-043). At or over it the loop stops and asks the coordinator (Needs input).
-- One agent runs at a time in a Project by default (`limits.max_concurrent`, configurable up to 3).
+- One agent run at a time in a Project by default (`limits.max_concurrent`, configurable up to 3). An agent may hold any number of runs at once (D-108).
 - `limits.max_runs` (default 4) caps all agent runs in the daemon, and `limits.max_projects` (default 2) caps the Projects building at once (D-092). Both are global-only keys. All limits hold together.
 - Harness holds are global: a usage limit in one Project holds that harness for every Project (D-034, D-092).
-- The Ready column is a queue: at most `limits.max_parents` parents are in flight (default 1, D-050), and a parent in Needs input keeps its slot (D-057).
-- Two QA failures → escalate rather than loop.
+- The Ready column is a queue: at most `limits.max_parents` split parents hold a slot (default 1, D-108). Grill and plan hold no slot. A parent in Needs input or blocked by an overlap holds no slot (D-108).
+- QA sends the parts back while the failing case count drops. It escalates to Needs input on a stall or after four failed rounds (D-108).
 - A global kill switch: `harnessd pause`, plus a UI button.
 
 ## Visibility

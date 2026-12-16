@@ -390,7 +390,7 @@ function settleDeps() {
     },
   };
   return {
-    deps: { linear, notifier, maxFailures: 2, log: (line: string) => logs.push(line) },
+    deps: { linear, notifier, maxFailures: 4, log: (line: string) => logs.push(line) },
     comments,
     moves,
     pings,
@@ -1165,7 +1165,7 @@ test("a failing re-QA Verify command adds T1 from its evidence (D-056)", async (
   ]);
 });
 
-test("the second failed re-QA sends the parent to Needs input and clears the cases (D-014, D-056)", async () => {
+test("the fourth failed re-QA sends the parent to Needs input and clears the cases (D-108, D-056)", async () => {
   resetQaAppFailures();
   const savedCase = {
     id: "C1",
@@ -1188,7 +1188,7 @@ test("the second failed re-QA sends the parent to Needs input and clears the cas
   };
   const s = settleDeps();
   const state = emptyLoopState();
-  state.qaFailures[parent.id] = 1;
+  state.qaFailures[parent.id] = 3;
   state.reviewedHeads = {
     [briefed.id]: {
       sha: "sha7",
@@ -1671,7 +1671,7 @@ test("a D-041 setup error neither adds to nor clears the not-judged count (D-052
   );
 });
 
-test("the second failure escalates to the human once and sends nothing back", async () => {
+test("a stalled second failure escalates to the human once and sends nothing back", async () => {
   const h = harness({ replies: [verdict([false, true])] });
   const input = { ...h.input, round: 2 };
   const result = await runQa(input, h.deps);
@@ -1680,6 +1680,7 @@ test("the second failure escalates to the human once and sends nothing back", as
   const s = settleDeps();
   const state = emptyLoopState();
   state.qaFailures[parent.id] = 1;
+  state.qaFailingCases = { [parent.id]: 1 };
   state.qaFeedback[backend.id] = { failing: ["old"] };
   assert.equal(await settleQa(state, { qa, parent }, result, s.deps), "escalated");
   assert.deepEqual(state.qaFailures, {});
@@ -1690,11 +1691,102 @@ test("the second failure escalates to the human once and sends nothing back", as
   ]);
   assert.equal(s.comments.length, 1);
   assert.equal(s.comments[0]?.issueId, parent.id);
-  assert.match(s.comments[0]?.body ?? "", /QA failed twice for MET-50, so this needs a human/);
+  assert.match(
+    s.comments[0]?.body ?? "",
+    /QA made no progress for MET-50: 1 failing cases after 1 the round before, so this needs a human \(D-108\)/,
+  );
   assert.match(s.comments[0]?.body ?? "", /- Avatars are served: nothing covers item 1/);
   assert.deepEqual(s.pings, [
-    "MET-50 needs input (QA failed twice): MET-53 could not approve MET-51 PR #7 https://github.test/o/r/pull/7 https://linear.test/MET-50",
+    "MET-50 needs input (QA stalled at 1 failing cases): MET-53 could not approve MET-51 PR #7 https://github.test/o/r/pull/7 https://linear.test/MET-50",
   ]);
+});
+
+test("QA sends back while the failing case count drops, and escalates on a stall (D-108)", async () => {
+  const request = (items: string[]): QaRunResult => ({
+    outcome: "changes_requested",
+    reviews: [
+      {
+        part: briefed,
+        pr: pr(7, briefed.key),
+        decision: "request_changes",
+        failing: items,
+      },
+    ],
+  });
+  // 3 cases before, 2 now: progress, so the round is sent back.
+  {
+    const s = settleDeps();
+    const state = emptyLoopState();
+    state.qaFailures[parent.id] = 1;
+    state.qaFailingCases = { [parent.id]: 3 };
+    assert.equal(await settleQa(state, { qa, parent }, request(["a", "b"]), s.deps), "sent_back");
+    assert.equal(state.qaFailures[parent.id], 2);
+    assert.equal(state.qaFailingCases?.[parent.id], 2);
+    assert.ok(s.logs.includes(`${qa.key}: QA round 2 failed with 2 failing (3 before), sent back`));
+  }
+  // No previous count: the first failed round sends back.
+  {
+    const s = settleDeps();
+    const state = emptyLoopState();
+    state.qaFailures[parent.id] = 1;
+    assert.equal(await settleQa(state, { qa, parent }, request(["a", "b"]), s.deps), "sent_back");
+    assert.equal(state.qaFailingCases?.[parent.id], 2);
+    assert.ok(
+      s.logs.includes(`${qa.key}: QA round 2 failed with 2 failing (none before), sent back`),
+    );
+  }
+  // 2 cases before, 2 now: no progress, so QA and the parent go to Needs input.
+  {
+    const s = settleDeps();
+    const state = emptyLoopState();
+    state.qaFailures[parent.id] = 1;
+    state.qaFailingCases = { [parent.id]: 2 };
+    assert.equal(await settleQa(state, { qa, parent }, request(["a", "b"]), s.deps), "escalated");
+    assert.equal(
+      s.comments.some((c) =>
+        c.body.includes(
+          "QA made no progress for MET-50: 2 failing cases after 2 the round before, so this needs a human (D-108)",
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      s.pings.some((ping) => ping.includes("QA stalled at 2 failing cases")),
+      true,
+    );
+    assert.equal(state.qaFailingCases, undefined);
+  }
+  // The fourth failed round escalates even with progress.
+  {
+    const s = settleDeps();
+    const state = emptyLoopState();
+    state.qaFailures[parent.id] = 3;
+    state.qaFailingCases = { [parent.id]: 9 };
+    assert.equal(await settleQa(state, { qa, parent }, request(["a"]), s.deps), "escalated");
+    assert.equal(
+      s.comments.some((c) =>
+        c.body.includes("QA failed 4 times for MET-50, so this needs a human (D-108)"),
+      ),
+      true,
+    );
+    assert.equal(state.qaFailingCases, undefined);
+  }
+});
+
+test("a not-judged escalation leaves the saved failing case count", async () => {
+  resetQaAppFailures();
+  const s = settleDeps();
+  const state = emptyLoopState();
+  state.qaFailingCases = { [parent.id]: 3 };
+  assert.equal(
+    await settleQa(state, { qa, parent }, notJudgedRound("timeout", "first"), s.deps),
+    "requeued",
+  );
+  assert.equal(
+    await settleQa(state, { qa, parent }, notJudgedRound("timeout", "second"), s.deps),
+    "escalated",
+  );
+  assert.deepEqual(state.qaFailingCases, { [parent.id]: 3 });
 });
 
 test("a part without an open PR is sent back without a checkout", async () => {
@@ -2787,13 +2879,13 @@ test("the QA failure cap records a reason, next step and time for QA and the par
   const result = await runQa({ ...h.input, round: 2 }, h.deps);
   const s = settleDeps();
   const state = emptyLoopState();
-  state.qaFailures[parent.id] = 1;
+  state.qaFailures[parent.id] = 3;
   assert.equal(
     await settleQa(state, { qa, parent }, result, { ...s.deps, now: () => NEEDS_INPUT_AT }),
     "escalated",
   );
   const record = {
-    reason: "QA failed twice: MET-53 could not approve MET-51",
+    reason: "QA failed 4 times: MET-53 could not approve MET-51",
     next: "Fix or answer, then move MET-53 to Ready and MET-50 to In Progress.",
     at: "2026-12-06T10:00:00.000Z",
   };
@@ -2836,11 +2928,11 @@ test("a failed move to Needs input records nothing for that issue (MET-440)", as
     },
   };
   const state = emptyLoopState();
-  state.qaFailures[parent.id] = 1;
+  state.qaFailures[parent.id] = 3;
   await settleQa(state, { qa, parent }, result, { ...s.deps, linear, now: () => NEEDS_INPUT_AT });
   assert.equal(state.needsInput?.[parent.id], undefined);
   assert.equal(
     state.needsInput?.[qa.id]?.reason,
-    "QA failed twice: MET-53 could not approve MET-51",
+    "QA failed 4 times: MET-53 could not approve MET-51",
   );
 });

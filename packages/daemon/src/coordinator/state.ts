@@ -543,6 +543,16 @@ export interface LoopState {
   usageBaseline?: Record<string, UsageBaseline>;
   /** Parents the loop split, per parent issue id (MET-154). Optional for old files. */
   splits?: Record<string, SplitRecord>;
+  /**
+   * Split parents that hold a parent slot now, by parent id, with the key and ISO time they
+   * took it (MET-1083, D-108). Optional for old files: no holders.
+   */
+  parentSlots?: Record<string, { key: string; at: string }>;
+  /**
+   * The failing case count of each parent's last failed QA round, by parent id (MET-1083).
+   * Missing means no previous count. Optional for old files.
+   */
+  qaFailingCases?: Record<string, number>;
   /** The workflow version each in-flight parent is pinned to (MET-1078). Optional for old files. */
   workflowPins?: Record<string, WorkflowPin>;
   /** Later parents held by a build-time file overlap, per later parent id (D-096). */
@@ -1134,6 +1144,19 @@ export function parseWorkflowPins(value: unknown): Record<string, WorkflowPin> {
   return out;
 }
 
+function parentSlotRecords(value: unknown): Record<string, { key: string; at: string }> {
+  const out: Record<string, { key: string; at: string }> = {};
+  if (typeof value !== "object" || value === null) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const entry = raw as Partial<{ key: string; at: string }> | null;
+    if (typeof entry !== "object" || entry === null) continue;
+    if (typeof entry.key !== "string" || entry.key === "") continue;
+    if (typeof entry.at !== "string" || entry.at === "") continue;
+    out[id] = { key: entry.key, at: entry.at };
+  }
+  return out;
+}
+
 function overlapHoldRecords(value: unknown): Record<string, OverlapHold> {
   const out: Record<string, OverlapHold> = {};
   if (typeof value !== "object" || value === null) return out;
@@ -1516,6 +1539,9 @@ export function parseLoopState(text: string): LoopState {
   const needsInput = needsInputRecords(raw.needsInput);
   const workflowPins =
     raw.workflowPins === undefined ? undefined : parseWorkflowPins(raw.workflowPins);
+  const parentSlots =
+    raw.parentSlots === undefined ? undefined : parentSlotRecords(raw.parentSlots);
+  const qaFailingCases = counts(raw.qaFailingCases);
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1546,6 +1572,8 @@ export function parseLoopState(text: string): LoopState {
       ? {}
       : { usageBaseline: usageBaselines(raw.usageBaseline) }),
     ...(raw.splits === undefined ? {} : { splits: splitRecords(raw.splits) }),
+    ...(parentSlots !== undefined && Object.keys(parentSlots).length > 0 ? { parentSlots } : {}),
+    ...(Object.keys(qaFailingCases).length > 0 ? { qaFailingCases } : {}),
     ...(workflowPins === undefined ? {} : { workflowPins }),
     ...(raw.overlapHolds === undefined
       ? {}

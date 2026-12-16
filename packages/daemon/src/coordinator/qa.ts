@@ -1594,7 +1594,7 @@ export interface QaRunInput {
   maxTurns?: number;
   /** 1 for the first round; shown in the review. */
   round: number;
-  /** `limits.qa_max_failures`. */
+  /** The QA stage maxRounds, default `QA_MAX_ROUNDS` (D-108). */
   maxRounds: number;
   /** The builder's Evidence section per part id, from the last ship (D-066, D-067). */
   evidence?: Readonly<Record<string, string>>;
@@ -2334,7 +2334,7 @@ export type QaLinear = Pick<TaskSource, "comment" | "moveTo">;
 export interface QaSettleDeps {
   linear: QaLinear;
   notifier: Notifier;
-  /** `limits.qa_max_failures`: failed rounds before the human is asked (D-014). */
+  /** Failed QA rounds before the human is asked: the stage maxRounds (D-108). */
   maxFailures: number;
   /** Where a QA failure goes (D-103, MET-1078). Default: the D-068 triage and send-back. */
   onFail?: StageOnFail;
@@ -2381,8 +2381,19 @@ function times(n: number): string {
   return n === 1 ? "once" : n === 2 ? "twice" : `${n} times`;
 }
 
-/**
- * Drops a part's saved cases from the reviewed head and the feedback, so the next QA after a
+const caseCount = (result: QaRunResult): number =>
+  result.reviews
+    .filter((review) => review.decision !== "approve")
+    .reduce((sum, review) => sum + Math.max(1, review.failing.length), 0);
+
+/** Deletes a parent's saved failing-case count, and the map when it is empty (MET-1083). */
+function clearFailingCases(state: Pick<LoopState, "qaFailingCases">, parentId: string): void {
+  if (state.qaFailingCases === undefined) return;
+  delete state.qaFailingCases[parentId];
+  if (Object.keys(state.qaFailingCases).length === 0) delete state.qaFailingCases;
+}
+
+/** Drops a part's saved cases from the reviewed head and the feedback, so the next QA after a
  * human move is a full round (D-052, D-056). The entry and its verdict stay.
  */
 function clearSavedCases(
@@ -2412,7 +2423,13 @@ function clearSavedCases(
 export async function settleQa(
   state: Pick<
     LoopState,
-    "qaFailures" | "qaFeedback" | "sessions" | "reviewedHeads" | "qaNotJudged" | "needsInput"
+    | "qaFailures"
+    | "qaFailingCases"
+    | "qaFeedback"
+    | "sessions"
+    | "reviewedHeads"
+    | "qaNotJudged"
+    | "needsInput"
   >,
   input: { qa: LinkedIssue; parent: Issue },
   result: QaRunResult,
@@ -2467,6 +2484,7 @@ export async function settleQa(
     await safely(`move ${qa.key} to Ready`, () => deps.linear.moveTo(qa.id, "Ready"));
     if (stopped) return "pending";
     delete state.qaFailures[parent.id];
+    clearFailingCases(state, parent.id);
     for (const r of result.reviews) clearNotJudged(state, r.part.id);
     return "approved";
   }
@@ -2559,14 +2577,19 @@ export async function settleQa(
     return "requeued";
   }
 
-  if (deps.onFail === "needs_input" || failures >= deps.maxFailures) {
+  const cases = caseCount(result);
+  const prev = state.qaFailingCases?.[parent.id];
+  const stalled = failures >= 2 && prev !== undefined && cases >= prev;
+  if (deps.onFail === "needs_input" || failures >= deps.maxFailures || stalled) {
     const failing = result.reviews.filter((r) => r.decision !== "approve");
     const keys = failing.map((r) => r.part.key);
     const firstPr = failing.find((r) => r.pr !== undefined)?.pr;
     const failedText =
       deps.onFail === "needs_input"
         ? `QA failed on ${keys.join(", ") || "the parts"} and the workflow sends every failure to Needs input (D-103)`
-        : `QA failed ${times(failures)} for ${parent.key}, so this needs a human (D-014)`;
+        : stalled
+          ? `QA made no progress for ${parent.key}: ${cases} failing cases after ${prev} the round before, so this needs a human (D-108)`
+          : `QA failed ${times(failures)} for ${parent.key}, so this needs a human (D-108)`;
     const body = [
       `**harnessd QA**: ${failedText}. ` +
         `${qa.key} and ${parent.key} are in Needs input, and nothing is sent back again.`,
@@ -2578,7 +2601,9 @@ export async function settleQa(
     const reason =
       deps.onFail === "needs_input"
         ? `QA failed on ${keys.join(", ") || "the parts"}`
-        : `QA failed ${times(failures)}`;
+        : stalled
+          ? `QA stalled at ${cases} failing cases`
+          : `QA failed ${times(failures)}`;
     const why = {
       reason: `${reason}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
       next: NEXT_STEP.qa(qa.key, parent.key),
@@ -2600,6 +2625,7 @@ export async function settleQa(
     );
     if (stopped) return "pending";
     delete state.qaFailures[parent.id];
+    clearFailingCases(state, parent.id);
     for (const r of result.reviews) {
       delete state.qaFeedback[r.part.id];
       clearSavedCases(state, r.part.id);
@@ -2646,6 +2672,11 @@ export async function settleQa(
   await safely(`re-queue ${qa.key}`, () => deps.linear.moveTo(qa.id, "Ready"));
   if (stopped) return "pending";
   state.qaFailures[parent.id] = failures;
+  state.qaFailingCases ??= {};
+  state.qaFailingCases[parent.id] = cases;
+  log(
+    `${qa.key}: QA round ${failures} failed with ${cases} failing (${prev === undefined ? "none" : prev} before), sent back`,
+  );
   for (const [feedback, r] of feedbackEntries) state.qaFeedback[r.part.id] = feedback;
   commitCounts();
   return "sent_back";

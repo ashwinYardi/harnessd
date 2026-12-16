@@ -34,6 +34,7 @@ import {
   tagNeedYouRows,
   teamWorking,
   waitLine,
+  waitWord,
 } from "./studio.ts";
 
 const issue = (over: Partial<BoardIssue>): BoardIssue => ({
@@ -241,6 +242,17 @@ test("segmentTimes gives each done stop the time to the next stop's entry, and n
     }),
   );
   assert.deepEqual(merged, ["5m", "1h 48m", "12m", "7m", undefined]);
+});
+
+test("waitWord names the overlapping parent or the slot holders (D-108)", () => {
+  assert.equal(
+    waitWord({ kind: "overlap", with: "MET-2", file: "src/a.ts" }),
+    "Waits on MET-2 · src/a.ts",
+  );
+  assert.equal(
+    waitWord({ kind: "slot", holders: ["MET-2", "MET-3"] }),
+    "Waits for a slot · MET-2, MET-3",
+  );
 });
 
 test("holdText shows the local reset time, or a backoff with no until", () => {

@@ -10,8 +10,10 @@ import {
   type StudioMerge,
   type StudioSnapshot,
   type StudioStop,
+  type StudioWait,
 } from "@harnessd/shared";
 import type { StudioMetrics } from "./metrics.ts";
+import type { ParentWait } from "./parent-slots.ts";
 import { isCanceledState } from "./split.ts";
 import { type LoopState, reviewPassed } from "./state.ts";
 import { waiting } from "./triage.ts";
@@ -38,6 +40,8 @@ export interface StudioSignals {
   heldHarness?: (id: string, stop: StudioStop) => HarnessId | undefined;
   /** The merged roles, so a run asks its kind (D-101). */
   roles?: RoleMap;
+  /** Why each split parent holds no slot now, by parent id (MET-1083). */
+  parentWaits?: ReadonlyMap<string, ParentWait>;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -191,6 +195,16 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       }
     }
 
+    let wait: StudioWait | undefined;
+    if (agent === undefined && hold === undefined && !needsInput && !blocked) {
+      const raw = input.parentWaits?.get(parent.id);
+      if (raw?.kind === "overlap") {
+        wait = { kind: "overlap", with: raw.with, file: [...raw.files].sort()[0] ?? "" };
+      } else if (raw?.kind === "slot") {
+        wait = { kind: "slot", holders: raw.holders };
+      }
+    }
+
     if (agent === undefined && (needsInput || blocked)) {
       agent = ticket?.lastAgent ?? input.coordinator;
     }
@@ -204,6 +218,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       stops: { ...ticket?.stops },
       ...(agent === undefined ? {} : { agent }),
       ...(hold === undefined ? {} : { hold }),
+      ...(wait === undefined ? {} : { wait }),
     });
   }
 
