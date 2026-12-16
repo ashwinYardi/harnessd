@@ -253,7 +253,7 @@ export function formatPartDescription(
     why,
     "",
     "**Spec links**",
-    `- ${parent.key}: ${parent.url}`,
+    `- ${parent.key}`,
     "",
     `**Size**: ${part.size}`,
     "",

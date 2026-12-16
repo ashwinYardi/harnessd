@@ -25,7 +25,7 @@ import type { ProjectRepo } from "../project/loops.ts";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
 import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
-import type { GrillContext } from "./prompt.ts";
+import { decisionIndex, type GrillContext, inlineDecisionRecords } from "./prompt.ts";
 import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
 import { isNoCodePart, readRoleLabel } from "./scope-labels.ts";
 
@@ -410,7 +410,7 @@ export function planReplyShape(builders: readonly Role[]): string {
     "repo": "a repo name from the Project repos list",
     "signatures": ["export function name(arg: Type): Result in path/file.ts"],
     "steps": ["one action"],
-    "tests": ["path/file.test.ts: test name: the cases it covers"],
+    "tests": ["path/file.test.ts: test name: inputs → expected value or error"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
     "qa": "none" | "verify" | "repo" | "project",
     "review": "yes" | "no",
@@ -1075,10 +1075,10 @@ export function buildPlanPrompt({
   roles,
   replan,
 }: PlanPromptInput): string {
+  const index = decisionIndex(context.decisions) || "(none)";
+  const inlined = inlineDecisionRecords(issue, context.decisions);
   const decisions =
-    context.decisions.length === 0
-      ? "(none)"
-      : context.decisions.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
+    inlined.length === 0 ? "(none)" : inlined.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
   const builders = builderRoles(roles);
   const uiRoles = builders.filter((role) => roleHasUiArea(role));
   const nonUiRoles = builders.filter((role) => !roleHasUiArea(role));
@@ -1120,14 +1120,59 @@ export function buildPlanPrompt({
   const noWorkRule = `- Only plan parts with real work. An issue with no UI work gets no ${joinOr(uiRoles.map((role) => role.name)) || "UI"} part; one with only UI work gets no ${joinOr(nonUiRoles.map((role) => role.name)) || "non-UI"} part.`;
   const qaRule = `- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a ${joinOr(nonUiRoles.map((role) => role.name)) || "non-UI"} part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo's live app when it has one. "project": QA starts the part repo's app and every other Project repo app that has [qa] kind; use it only when this Project lists at least two repos with [qa] kind and one repo's app cannot prove the items, and then its scopeReason says why one repo's app is not enough. A ${joinOr(uiRoles.map((role) => role.name)) || "UI"} part is always "repo" or "project".`;
   const parts = [
-    `You are the harnessd coordinator. Plan the parts of this Linear issue for the ${joinAnd(builders.map(roleTitle)) || "Builder"} agents.`,
+    `## Spec (docs/SPEC.md)\n${context.spec || "(missing)"}`,
+    `## Decision index (docs/decisions/)\n${index}\nRead any other record by its path before you rely on it.`,
+    `## Decision records (docs/decisions/)\n${decisions}`,
+    `## Glossary (GLOSSARY.md)\n${context.glossary || "(none)"}`,
+  ];
+  if (context.vaultGlossary && context.vaultGlossary.length > 0) {
+    parts.push(
+      `## Workspace glossary (.harnessd/vault/glossary/)\n${context.vaultGlossary.join("\n\n")}`,
+    );
+  }
+  parts.push(
+    `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n` +
+      `Labels: ${issue.labels.join(", ") || "(none)"}\n\n` +
+      `### Body\n${issue.description.trim() || "(empty)"}\n\n### Done when\n${doneWhenList(issue)}`,
+  );
+  if (calls && calls.length > 0) {
+    parts.push(
+      `## Calls from the grill\n${calls.map((c, i) => `${i + 1}. ${c.question} → ${c.answer}`).join("\n")}`,
+    );
+  }
+  if (repos !== undefined && repos.length > 0) {
+    const working = repos[0]?.name ?? "(unknown)";
+    parts.push(
+      `## Project repos\nThe working repo is ${working}; a part without a "repo" field runs there.\n` +
+        repos
+          .map(
+            (repo) =>
+              `- ${repo.name}: ${repo.path}${repo.origin === undefined ? "" : ` (${repo.origin})`}`,
+          )
+          .join("\n"),
+    );
+  }
+  if (replan !== undefined) {
+    const n = replan.index + 1;
+    parts.push(
+      `## Re-plan part ${n}\n` +
+        `The builder of part ${n} (${replan.partKey}) stopped. It reports that its plan is wrong:\n` +
+        `"${replan.reason}"\n` +
+        "Every part's current plan, in plan order, as JSON:\n" +
+        `${JSON.stringify(replan.parts, null, 2)}\n` +
+        `Fix only part ${n}. Keep its role and its doneWhen numbers. Reply with the plan shape above, with exactly one part in "parts": the fixed part ${n}. "reason" says what you changed.`,
+    );
+  }
+  if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
+  parts.push(
     [
+      `Plan the parts of this Linear issue for the ${joinAnd(builders.map(roleTitle)) || "Builder"} agents.`,
       "Rules:",
       roleRule,
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
       splitParts || "- When you split by area, order the parts by their roles' file areas.",
       "- A part lists the repo paths it changes.",
-      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" below. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
+      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" above. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
       docsRule,
       "A docs-only ticket stays one part.",
       noWorkRule,
@@ -1135,8 +1180,8 @@ export function buildPlanPrompt({
       '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. For a split, name why: the work does not fit size M, or it has independent chunks. A plan with no reason is invalid.',
       "- harnessd adds the QA sub-issue itself; you only choose the QA scope of each part.",
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
-      '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
-      '- Each part is an exact build plan for a builder that makes no design choices (D-109): "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (every repo-relative path it changes), "signatures" (every exported function, type and constant it adds or changes, with the full signature and its file; [] only when it changes none), "steps" (ordered logic steps, one action each), "tests" (each test to write first: file, test name and cases; [] only for a docs-only part), "verify" (each exact command and what its output must show), "outOfScope" and "doNotTouch" (the files, functions and behaviour it must leave unchanged).',
+      '- Each part lists the grill calls that apply to it in "calls": the call numbers above, or their question texts.',
+      '- Each part is an exact build plan for a builder that makes no design choices (D-109): "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (every repo-relative path it changes), "signatures" (every exported function, type and constant it adds or changes, with the full signature and its file; [] only when it changes none), "steps" (ordered logic steps, one action each), "tests" (each test to write first: file, test name, the inputs and the expected value or error; [] only for a docs-only part), "verify" (each exact command and what its output must show), "outOfScope" and "doNotTouch" (the files, functions and behaviour it must leave unchanged).',
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
@@ -1156,51 +1201,15 @@ export function buildPlanPrompt({
           `- ${entry.name}: ${entry.areas.length > 0 ? entry.areas.join(", ") : "(no areas)"}`,
       ),
     ].join("\n"),
-    `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${planReplyShape(builders)}`,
-  ];
+  );
   if (errors !== undefined && errors.length > 0) {
     parts.push(
       `## Errors in your previous plan\nYour last reply was rejected. Fix every item and reply again with only the JSON object:\n${errors.map((e) => `- ${e}`).join("\n")}`,
     );
   }
-  if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
-  if (repos !== undefined && repos.length > 0) {
-    const working = repos[0]?.name ?? "(unknown)";
-    parts.push(
-      `## Project repos\nThe working repo is ${working}; a part without a "repo" field runs there.\n` +
-        repos
-          .map(
-            (repo) =>
-              `- ${repo.name}: ${repo.path}${repo.origin === undefined ? "" : ` (${repo.origin})`}`,
-          )
-          .join("\n"),
-    );
-  }
   parts.push(
-    `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n` +
-      `Labels: ${issue.labels.join(", ") || "(none)"}\n\n` +
-      `### Body\n${issue.description.trim() || "(empty)"}\n\n### Done when\n${doneWhenList(issue)}`,
+    `## Reply\nReply with strict JSON only, no prose and no code fence, in exactly this shape:\n${planReplyShape(builders)}`,
   );
-  if (calls && calls.length > 0) {
-    parts.push(
-      `## Calls from the grill\n${calls.map((c, i) => `${i + 1}. ${c.question} → ${c.answer}`).join("\n")}`,
-    );
-  }
-  parts.push(
-    `## Spec (docs/SPEC.md)\n${context.spec || "(missing)"}`,
-    `## Decision records (docs/decisions/)\n${decisions}`,
-  );
-  if (replan !== undefined) {
-    const n = replan.index + 1;
-    parts.push(
-      `## Re-plan part ${n}\n` +
-        `The builder of part ${n} (${replan.partKey}) stopped. It reports that its plan is wrong:\n` +
-        `"${replan.reason}"\n` +
-        "Every part's current plan, in plan order, as JSON:\n" +
-        `${JSON.stringify(replan.parts, null, 2)}\n` +
-        `Fix only part ${n}. Keep its role and its doneWhen numbers. Reply with the plan shape above, with exactly one part in "parts": the fixed part ${n}. "reason" says what you changed.`,
-    );
-  }
   return `${parts.join("\n\n")}\n`;
 }
 

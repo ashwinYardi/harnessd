@@ -308,7 +308,7 @@ test("splitIssue creates the parts and a QA sub-issue that every part blocks", a
     "**Verify**\n- `pnpm test` → the API tests pass",
     "**Out of scope**\nThe board UI.",
     "**Why**\nPeople tell agents apart.\nAt a glance.",
-    "**Spec links**\n- MET-40: https://linear.test/MET-40",
+    "**Spec links**\n- MET-40",
     "**Size**: S",
   ]) {
     assert.ok(backend.description.includes(text), text);

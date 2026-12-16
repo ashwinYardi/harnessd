@@ -1193,8 +1193,13 @@ test("a malformed decision or call entry makes the reply invalid (D-044)", () =>
 
 test("buildPlanPrompt carries the brief fields, the rules, the issue and the context", () => {
   const prompt = buildPlanPrompt({
-    issue: issue(),
-    context: { spec: "THE SPEC", decisions: [{ name: "D-014", text: "Sizes." }] },
+    issue: issue({
+      description: "Uses D-014.\n\n**Done when**\n- [ ] Avatars show\n\n**Size**: M",
+    }),
+    context: {
+      spec: "THE SPEC",
+      decisions: [{ name: "D-014-limits.md", text: "# D-014 Limits\n\nStatus: accepted. Sizes." }],
+    },
     instructions: "Keep parts small.",
     calls: [{ question: "Where?", answer: "daemon", basis: "SPEC" }],
   });
@@ -1209,7 +1214,7 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
     "- [ ] Avatars show",
     "1. Where? → daemon",
     "THE SPEC",
-    "### D-014\nSizes.",
+    "### D-014-limits.md\n# D-014 Limits\n\nStatus: accepted. Sizes.",
   ]) {
     assert.ok(prompt.includes(text), text);
   }
@@ -1880,4 +1885,70 @@ test("the plan prompt and reply shape name signatures, tests and doNotTouch (D-1
   }
   assert.match(prompt, /exact build plan for a builder that makes no design choices/);
   assert.match(prompt, /Do not touch|doNotTouch/);
+});
+
+test("the plan prompt asks each test entry for its inputs and expected value or error", () => {
+  const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
+  assert.ok(
+    prompt.includes('"tests": ["path/file.test.ts: test name: inputs → expected value or error"]'),
+  );
+  assert.match(
+    prompt,
+    /each test to write first: file, test name, the inputs and the expected value or error/,
+  );
+});
+
+test("the plan prompt inlines named records and indexes the rest", () => {
+  const records = [
+    { name: "D-049-brief.md", text: "# D-049 Brief\n\nStatus: accepted. Amends D-040." },
+    { name: "D-040-spend.md", text: "# D-040 Spend\n\nStatus: accepted." },
+    { name: "D-999-other.md", text: "# D-999 Other\n\nStatus: accepted." },
+  ];
+  const prompt = buildPlanPrompt({
+    issue: issue({
+      description: "Uses D-049.\n\n**Done when**\n- [ ] Avatars show\n\n**Size**: M",
+    }),
+    context: { spec: "THE SPEC", decisions: records },
+  });
+  assert.ok(
+    prompt.includes("### D-049-brief.md\n# D-049 Brief\n\nStatus: accepted. Amends D-040."),
+  );
+  assert.ok(prompt.includes("### D-040-spend.md\n# D-040 Spend\n\nStatus: accepted."));
+  assert.doesNotMatch(prompt, /### D-999-other\.md\n/);
+  assert.match(prompt, /D-999 Other — accepted — docs\/decisions\/D-999-other\.md/);
+  assert.match(prompt, /Read any other record by its path before you rely on it\./);
+});
+
+test("the plan prompt puts data first, rules after, and the reply shape last", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: {
+      spec: "THE SPEC",
+      decisions: [{ name: "D-014-limits.md", text: "# D-014 Limits\n\nStatus: accepted." }],
+      glossary: "**Pin**: a commit.",
+    },
+    calls: [{ question: "Where?", answer: "daemon", basis: "SPEC" }],
+    instructions: "THE INSTRUCTIONS",
+  });
+  assert.doesNotMatch(prompt, /You are the harnessd coordinator/);
+  const order = [
+    "## Spec (docs/SPEC.md)",
+    "## Decision index (docs/decisions/)",
+    "## Decision records (docs/decisions/)",
+    "## Glossary (GLOSSARY.md)",
+    "## Issue MET-40",
+    "## Calls from the grill",
+    "## Coordinator instructions",
+    "Plan the parts of this Linear issue",
+    "## Reply",
+  ].map((section) => prompt.indexOf(section));
+  assert.ok(
+    order.every((at) => at >= 0),
+    prompt,
+  );
+  assert.deepEqual(
+    order,
+    [...order].sort((a, b) => a - b),
+  );
+  assert.equal(prompt.trimEnd().endsWith("}"), true, "the reply shape is the last block");
 });

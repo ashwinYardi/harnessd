@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Call, Issue, LinkedIssue } from "@harnessd/shared";
 import {
+  BLOCKED_MARKER,
+  blockedReason,
   formatPlanMarkdown,
   MAX_REPLANS,
   PLAN_FILE,
@@ -62,9 +64,13 @@ function child(id: string, key: string, description: string): LinkedIssue {
   };
 }
 
-test("planWrongReason reads case and leading spaces, and rejects an empty reason or other text (D-109)", () => {
+test("planWrongReason reads case and leading spaces, any line, and rejects an empty reason or other text (D-109)", () => {
   assert.equal(planWrongReason("plan wrong: the API does not exist"), "the API does not exist");
   assert.equal(planWrongReason("  PLAN WRONG:   nothing here  "), "nothing here");
+  assert.equal(
+    planWrongReason("I tried the build.\nplan wrong: the API does not exist"),
+    "the API does not exist",
+  );
   assert.equal(planWrongReason("plan wrong:"), undefined);
   assert.equal(planWrongReason("plan wrong:   "), undefined);
   assert.equal(planWrongReason("not plan wrong: x"), undefined);
@@ -73,6 +79,23 @@ test("planWrongReason reads case and leading spaces, and rejects an empty reason
   assert.equal(PLAN_WRONG_MARKER, "plan wrong:");
   assert.equal(MAX_REPLANS, 2);
   assert.equal(PLAN_FILE, ".harnessd/plan.md");
+});
+
+test("blockedReason reads the blocked marker at the start of any line, and both parsers keep their own marker (D-109)", () => {
+  assert.equal(blockedReason("blocked: install fails"), "install fails");
+  assert.equal(
+    blockedReason("Some text\n  BLOCKED:   a test fails on main  "),
+    "a test fails on main",
+  );
+  assert.equal(blockedReason("blocked:"), undefined);
+  assert.equal(blockedReason("blocked:   "), undefined);
+  assert.equal(blockedReason("this is blocked: nope"), undefined);
+  assert.equal(blockedReason("I think blocked: x"), undefined);
+  assert.equal(blockedReason(undefined), undefined);
+  assert.equal(BLOCKED_MARKER, "blocked:");
+  const both = "blocked: no network\nplan wrong: the API moved";
+  assert.equal(planWrongReason(both), "the API moved");
+  assert.equal(blockedReason(both), "no network");
 });
 
 test("partPlansAtSplit stores each part with its index, doneWhen text, role override and level (D-109)", () => {

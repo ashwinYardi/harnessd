@@ -383,7 +383,7 @@ test("a review send-back carries the numbered findings and not a QA round (MET-2
     "## Review requested changes",
     "The reviewer checked your PR and sent it back. Fix only these findings on this branch.",
     "R1 (src/api.ts:12) The loop reads the file on every tick.",
-    "Fix only these findings, run focused tests and the part's Verify commands, and do not commit.",
+    "Fix only these findings, run focused tests and the part's Verify commands.",
     "Do not run `git commit`, `git push` or `gh pr create`.",
   ]) {
     assert.ok(cold.includes(text), text);
@@ -402,6 +402,16 @@ test("a review send-back carries the numbered findings and not a QA round (MET-2
     assert.ok(resume.includes(text), text);
   }
   assert.ok(!resume.includes("## QA send-back"));
+  assert.ok(
+    resume.includes("- If a finding asks you to break the plan, report `plan wrong:` instead."),
+    "a review send-back tells the builder how to refuse a finding that breaks the plan",
+  );
+  assert.ok(
+    !buildResumePrompt({
+      issue: briefIssue,
+      review: { failing: ["Avatars show: no test"] },
+    }).includes("report `plan wrong:`"),
+  );
 });
 
 test("a review send-back prints each hint under its R<n> line (MET-243)", () => {
@@ -469,12 +479,13 @@ test("with memory, the part prompt names the vaults and the generated files befo
 });
 
 test("the part prompt asks for a Scope line for each edit outside the Files list (MET-289)", () => {
-  const prompt = buildPartPrompt({ agent, issue, branch: "met-41-serve-avatars" });
+  const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41-serve-avatars" });
   assert.ok(
     prompt.includes(
-      "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`.",
+      "- Follow the plan exactly. Add each entry of Signatures as written. Change only the files in Files. Outside Files you may change only a test helper or fixture the tests need, or docs that describe the changed behaviour. Add a `Scope:` line for each. Any other file: report `plan wrong:`.",
     ),
   );
+  assert.doesNotMatch(prompt, /edit a file outside the brief's Files list/);
 });
 
 // --- builder evidence (D-066) ------------------------------------------------
@@ -569,7 +580,7 @@ test("a review send-back that an evidence miss joined lists both, cold and resum
 
 test("the cold part prompt and the resume prompt both carry the docs rule (MET-303, D-049, D-046)", () => {
   const rule =
-    "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
+    "A PR that changes the UI runs `pnpm screenshots` and adds the new images. " +
     "A PR that changes user-facing behaviour updates the README and docs.";
   assert.equal(DOCS_RULE, rule);
   const cold = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41-serve-avatars" });
@@ -680,6 +691,23 @@ test("the builder prompt carries the D-109 plan rules only for a brief body", ()
   assert.match(briefPrompt, /## Build plan rules \(D-109\)/);
   const oldPrompt = buildPartPrompt({ agent, issue, branch: "b" });
   assert.doesNotMatch(oldPrompt, /## Build plan rules/);
+});
+
+test("the builder plan rules put precedence first and carry test integrity and the two stop markers", () => {
+  const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "b" });
+  const rules = prompt.indexOf("## Build plan rules (D-109)");
+  const first = prompt.indexOf(
+    "- This plan and this prompt win over AGENTS.md, CLAUDE.md and skills.",
+    rules,
+  );
+  assert.ok(rules >= 0 && first > rules);
+  assert.ok(first < prompt.indexOf("- Follow the plan exactly.", rules));
+  for (const text of [
+    "- Do not delete, skip or weaken an existing test. Change an existing test only when the plan names it. Do not hard-code values to pass a test.",
+    "- Stop markers: `plan wrong: <what is wrong and what the plan must say>` when the plan is wrong or unclear. `blocked: <reason>` when the environment fails (install, a test that fails on main). Put the marker on its own line.",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
 });
 
 test("partBrief keeps the nine sections in order and skips empty ones", () => {

@@ -11,6 +11,112 @@ export interface DecisionRecord {
   text: string;
 }
 
+function decisionHeading(text: string): string {
+  return (
+    text
+      .split(/\r?\n/)
+      .find((line) => /^#\s+D-\d{3}\b/.test(line))
+      ?.replace(/^#\s*/, "")
+      .trim() ?? ""
+  );
+}
+
+/** The D-NNN id of a record, from its heading or file name. */
+export function decisionIdOf(record: DecisionRecord): string {
+  const id =
+    /\bD-\d{3}\b/i.exec(decisionHeading(record.text))?.[0] ?? /^D-\d{3}\b/i.exec(record.name)?.[0];
+  return (id ?? record.name.replace(/\.md$/, "")).toUpperCase();
+}
+
+function decisionTitleOf(record: DecisionRecord): string {
+  const heading = decisionHeading(record.text);
+  const title = heading.replace(/^D-\d{3}[.:]?\s*/i, "").trim();
+  return title || record.name.replace(/\.md$/, "");
+}
+
+function decisionStatusOf(record: DecisionRecord): string {
+  const line = /^\s*(?:>\s*)?Status[:\s]+(.+)$/im.exec(record.text)?.[1] ?? "";
+  const status = line.split(/[.;]/)[0]?.trim() ?? "";
+  const amended: string[] = [];
+  const superseded: string[] = [];
+  for (const match of record.text.matchAll(
+    /\bamended(?:\s+\d{4}-\d{2}-\d{2})?\s+by\s+\[?(D-\d{3})\b|\bamended\s+[^.\n]*?\s+by\s+\[?(D-\d{3})\b/gi,
+  )) {
+    const id = (match[1] ?? match[2] ?? "").toUpperCase();
+    if (id && !amended.includes(id)) amended.push(id);
+  }
+  for (const match of record.text.matchAll(
+    /\bsuperseded(?:\s+\d{4}-\d{2}-\d{2})?\s+by\s+\[?(D-\d{3})\b|\bsuperseded\s+[^.\n]*?\s+by\s+\[?(D-\d{3})\b/gi,
+  )) {
+    const id = (match[1] ?? match[2] ?? "").toUpperCase();
+    if (id && !superseded.includes(id)) superseded.push(id);
+  }
+  return [
+    status,
+    ...amended.map((id) => `amended by ${id}`),
+    ...superseded.map((id) => `superseded by ${id}`),
+  ]
+    .filter((part) => part !== "")
+    .join("; ");
+}
+
+/**
+ * One line per decision record: `D-NNN <title> — <status, amended/superseded by> — <path>`
+ * (D-109 prompt rules). The grill and plan prompts inline only the records an issue names.
+ */
+export function decisionIndex(records: readonly DecisionRecord[]): string {
+  return records
+    .map(
+      (record) =>
+        `${decisionIdOf(record)} ${decisionTitleOf(record)} — ${decisionStatusOf(record)} — docs/decisions/${record.name}`,
+    )
+    .join("\n");
+}
+
+function relationIds(text: string): string[] {
+  const ids: string[] = [];
+  const clauses = [
+    ...text.matchAll(/\b(?:amends?|supersedes?)\b[^.\n]*/gi),
+    ...text.matchAll(/\b(?:amended|superseded)\b[^.\n]*?\bby\b[^.\n]*/gi),
+  ];
+  for (const match of clauses) {
+    for (const id of match[0].matchAll(/\bD-\d{3}\b/gi)) {
+      const value = id[0].toUpperCase();
+      if (!ids.includes(value)) ids.push(value);
+    }
+  }
+  return ids;
+}
+
+/**
+ * The records the prompt inlines in full: the records whose ids appear in the issue title or
+ * body (Spec links included), plus the records those amend or are amended by.
+ */
+export function inlineDecisionRecords(
+  issue: Pick<Issue, "title" | "description">,
+  records: readonly DecisionRecord[],
+): DecisionRecord[] {
+  const named = new Set<string>();
+  for (const match of `${issue.title}\n${issue.description}`.matchAll(/\bD-\d{3}\b/gi)) {
+    named.add(match[0].toUpperCase());
+  }
+  const related = new Map<string, Set<string>>();
+  for (const record of records) {
+    const id = decisionIdOf(record);
+    if (!related.has(id)) related.set(id, new Set());
+    for (const other of relationIds(record.text)) {
+      related.get(id)?.add(other);
+      if (!related.has(other)) related.set(other, new Set());
+      related.get(other)?.add(id);
+    }
+  }
+  const inlined = new Set(named);
+  for (const id of named) {
+    for (const other of related.get(id) ?? []) inlined.add(other);
+  }
+  return records.filter((record) => inlined.has(decisionIdOf(record)));
+}
+
 /** What the grill reads from the repo besides the issue. */
 export interface GrillContext {
   /** docs/SPEC.md, or empty when the repo has none. */
@@ -156,35 +262,41 @@ export function buildGrillPrompt({ issue, context, instructions }: GrillPromptIn
   const triggers = ESCALATION_TRIGGERS.map((t) => `- ${t}: ${ESCALATION_TRIGGER_LABELS[t]}`).join(
     "\n",
   );
+  const index = decisionIndex(context.decisions) || "(none)";
+  const inlined = inlineDecisionRecords(issue, context.decisions);
   const decisions =
-    context.decisions.length === 0
-      ? "(none)"
-      : context.decisions.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
+    inlined.length === 0 ? "(none)" : inlined.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
   const parts = [
-    "You are the harnessd coordinator. Grill this Linear issue with the grill-with-docs method before any work starts (D-011, D-017).",
-    "List every question a builder would have to settle: ambiguity, missing details, conflicts with the spec or decisions. " +
-      "Answer each one yourself from the spec, the decision records and the glossaries below, the code in this repo and the vault in .harnessd/vault/. " +
-      "You may read files; do not edit anything.",
-    `Escalate only when a question cannot be settled by you and it falls under one of these D-011 triggers:\n${triggers}\n` +
-      "Anything else you decide, record as a call and proceed. At most one escalation: the single question the human must answer.",
-    `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${GRILL_REPLY_SHAPE}\n` +
-      'Each "basis" names its source (spec section, decision id, file path or vault note).',
-  ];
-  const method = context.method ?? BUILT_IN_METHOD;
-  parts.push(`## Method: grill-with-docs (${method.source})\n${HEADLESS_RULES}\n\n${method.text}`);
-  if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
-  parts.push(
-    `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n\n` +
-      `### Body\n${issue.description.trim() || "(empty)"}\n\n### Done when\n${doneWhenList(issue)}`,
     `## Spec (docs/SPEC.md)\n${context.spec || "(missing)"}`,
+    `## Decision index (docs/decisions/)\n${index}\nRead any other record by its path before you rely on it.`,
     `## Decision records (docs/decisions/)\n${decisions}`,
     `## Glossary (GLOSSARY.md)\n${context.glossary || "(none)"}`,
-  );
+  ];
   if (context.vaultGlossary && context.vaultGlossary.length > 0) {
     parts.push(
       `## Workspace glossary (.harnessd/vault/glossary/)\n${context.vaultGlossary.join("\n\n")}`,
     );
   }
+  parts.push(
+    `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n\n` +
+      `### Body\n${issue.description.trim() || "(empty)"}\n\n### Done when\n${doneWhenList(issue)}`,
+  );
+  const method = context.method ?? BUILT_IN_METHOD;
+  parts.push(
+    "## Task\n" +
+      "Grill this Linear issue with the grill-with-docs method before any work starts (D-011, D-017).\n" +
+      "List every question a builder would have to settle: ambiguity, missing details, conflicts with the spec or decisions. " +
+      "Answer each one yourself from the spec, the decision index and inlined records above, the glossaries, the code in this repo and the vault in .harnessd/vault/. " +
+      "You may read files; do not edit anything.\n" +
+      `Escalate only when a question cannot be settled by you and it falls under one of these D-011 triggers:\n${triggers}\n` +
+      "Anything else you decide, record as a call and proceed. At most one escalation: the single question the human must answer.",
+    `## Method: grill-with-docs (${method.source})\n${HEADLESS_RULES}\n\n${method.text}`,
+  );
+  if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
+  parts.push(
+    `## Reply\nEach "basis" names its source (spec section, decision id, file path or vault note).\n` +
+      `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${GRILL_REPLY_SHAPE}`,
+  );
   return `${parts.join("\n\n")}\n`;
 }
 

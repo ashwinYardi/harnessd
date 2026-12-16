@@ -11895,6 +11895,93 @@ test("a plan-wrong report on a part with no stored plan moves it to Needs input 
   assert.ok(t.logs.some((line) => line.includes("no stored plan, Needs input")));
 });
 
+test("a builder blocked report fails the run without a re-plan and logs the reason (D-109)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const t = setup({ linear });
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish(
+    "ok",
+    undefined,
+    "I cannot install the packages.\nblocked: install fails with no network",
+  );
+  await t.loop.idle();
+  assert.equal(part.state, "Ready");
+  assert.equal(t.memory.state.attempts[part.id], 1, "a blocked report counts as a failed run");
+  assert.ok(
+    t.logs.some((line) =>
+      line.includes(`${part.key}: builder blocked: install fails with no network`),
+    ),
+  );
+  assert.match(
+    t.linear.comments.at(-1)?.body ?? "",
+    /run failed \(error: builder blocked: install fails/,
+  );
+  assert.equal(t.memory.state.partPlans?.[part.id]?.pending, undefined);
+  assert.equal(
+    t.adapter.tasks.some((task) => task.id.startsWith(`plan-${part.key}`)),
+    false,
+    "no re-plan runs",
+  );
+});
+
+test("plan wrong wins when a builder report has both stop markers (D-109)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const t = setup({ linear });
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish("ok", undefined, "blocked: no network\nplan wrong: the API does not exist");
+  await t.loop.idle();
+  assert.equal(part.state, "Needs input");
+  assert.ok(
+    linear.comments.some(
+      (comment) =>
+        comment.key === part.key && /builder reports the plan is wrong/.test(comment.body),
+    ),
+    linear.comments.map((comment) => comment.body).join("\n"),
+  );
+  assert.equal(
+    t.logs.some((line) => line.includes("builder blocked:")),
+    false,
+  );
+});
+
+test("a plan-wrong reason is stored up to 2000 chars, not cut at 300 (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const t = setup({ linear });
+  const at = "2026-12-16T10:00:00.000Z";
+  t.memory.state.splits = {
+    [parent.id]: { key: parent.key, parts: [part.id], files: ["src/backend.ts"], at },
+  };
+  t.memory.state.partPlans = {
+    [part.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: part.key,
+      index: 0,
+      plan: storedPlan(),
+      doneWhen: ["Works", "Has tests"],
+      calls: [],
+      version: 1,
+      at,
+      replans: 0,
+    },
+  };
+  const reason = `the API moved ${"x".repeat(500)} end-marker`;
+  await t.loop.tick();
+  (await nextRun(t.adapter)).finish("ok", undefined, `plan wrong: ${reason}`);
+  await t.loop.idle();
+  assert.equal(t.memory.state.partPlans?.[part.id]?.pending?.reason, reason);
+});
+
 test("a re-plan sees only the current split's parts and stale part plans are pruned (D-109)", async () => {
   const linear = new FakeLinear();
   const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });

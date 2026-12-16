@@ -9,6 +9,8 @@ export const PLAN_FILE = ".harnessd/plan.md";
 export const MAX_REPLANS = 2;
 /** The fixed start of a builder report that says the plan is wrong (D-109). */
 export const PLAN_WRONG_MARKER = "plan wrong:";
+/** The fixed start of a builder report that says the environment blocks the run (D-109). */
+export const BLOCKED_MARKER = "blocked:";
 
 /** One part's stored build plan in loop.json (D-109). */
 export interface PartPlanRecord {
@@ -33,11 +35,25 @@ export interface PartPlanRecord {
   pending?: { reason: string; at: string };
 }
 
-/** The reason after `plan wrong:` at the start of a trimmed report, else undefined. */
-export function planWrongReason(finalText: string | undefined): string | undefined {
+function markerReason(finalText: string | undefined, marker: string): string | undefined {
   if (finalText === undefined) return undefined;
-  const match = /^plan wrong:\s*(\S[\s\S]*)$/i.exec(finalText.trim());
-  return match?.[1]?.trim();
+  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^${escaped}\\s*(\\S.*)$`, "i");
+  for (const line of finalText.split(/\r?\n/)) {
+    const match = pattern.exec(line.trim());
+    if (match?.[1] !== undefined) return match[1].trim();
+  }
+  return undefined;
+}
+
+/** The reason after `plan wrong:` at the start of any line, else undefined. */
+export function planWrongReason(finalText: string | undefined): string | undefined {
+  return markerReason(finalText, PLAN_WRONG_MARKER);
+}
+
+/** The reason after `blocked:` at the start of any line, else undefined. */
+export function blockedReason(finalText: string | undefined): string | undefined {
+  return markerReason(finalText, BLOCKED_MARKER);
 }
 
 /** The stored records for the parts a split just made or reused, by part id. */

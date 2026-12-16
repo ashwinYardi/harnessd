@@ -429,6 +429,7 @@ function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
 /** The reviewer's prompt for one PR. */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
   const { agent, part, parent, pr, diff, memory, ci, evidence } = input;
+  const hasPlan = extractSection(part.description, "Do not touch") !== "";
   const out = agentPromptHeader(agent, part, "");
   out.push(
     `## PR under review\nPart ${part.key}: ${part.title} (${part.url})\n` +
@@ -448,6 +449,11 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "- Judge the change, not the tests alone: a green test run does not excuse a design fault or a hot-path regression.",
       "- A finding names the file and the line closest to the fault. A design finding points at the line where the design breaks.",
       "- Mark a finding `blocking` only when it must be fixed before merge. A `nit` is polish that does not block.",
+      ...(hasPlan
+        ? [
+            "- The architect set the design in the plan. A design point the plan sets is a nit. Block only on correctness, security, scope against the plan, or a Done-when gap.",
+          ]
+        : []),
       `- ${REVIEW_SCOPE_RULE}`,
       `- ${ONE_PASS_REVIEW_RULE}`,
       ...BLOCK_RULES,

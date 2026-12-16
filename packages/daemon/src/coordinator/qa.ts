@@ -49,7 +49,7 @@ import { extractJson, runForReply } from "./grill.ts";
 import { NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
-import { type AgentMemory, memorySection } from "./prompt.ts";
+
 import {
   freePort,
   type ProjectQaContext,
@@ -63,7 +63,13 @@ import {
   startQaApp,
 } from "./qa-app.ts";
 import { readPartQa } from "./scope-labels.ts";
-import { extractSection, readPartMarker, readPartRepo, sectionList } from "./split.ts";
+import {
+  extractSection,
+  readPartMarker,
+  readPartRepo,
+  sectionList,
+  withoutSections,
+} from "./split.ts";
 import type { LoopState, NotJudgedCount, QaCase, ReviewedHead } from "./state.ts";
 
 // The review parser reuses the QA parse steps (MET-223, D-041, D-052).
@@ -999,8 +1005,6 @@ export interface QaPromptInput {
   /** The part's Verify commands, each with what it must show (MET-162). */
   verify?: string[];
   tests: TestRun;
-  /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
-  memory?: AgentMemory;
   /** The running app, when the repo declares one (MET-177, D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
   /** Every running app of a `project` round (D-097); replaces `app` when set. */
@@ -1083,7 +1087,6 @@ export function buildQaPrompt(input: QaPromptInput): string {
     checklist,
     verify,
     tests,
-    memory,
     app,
     apps,
     evidence,
@@ -1095,6 +1098,10 @@ export function buildQaPrompt(input: QaPromptInput): string {
   const out = agentPromptHeader(agent, qa);
   const ownItems = partHasItems(part);
   const doneWhen = ownItems ? `${part.key}: ${part.title}` : `${parent.key}: ${parent.title}`;
+  const brief = withoutSections(
+    part.description,
+    ownItems ? ["Grill calls", "Done when", "Verify"] : ["Grill calls"],
+  );
 
   let fileList: string;
   if (files === undefined) fileList = "(could not list them; run `gh pr diff`)";
@@ -1129,7 +1136,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
     `## Tests\nharnessd ran the repo's tests in this worktree before you started: ${describeTests(tests)}.\n` +
       `\`\`\`text\n${tail(tests.output, MAX_TEST_TAIL) || "(no output)"}\n\`\`\``,
     ...(live === undefined ? (app === undefined ? [] : [appSection(app)]) : [appsSection(live)]),
-    `## Part brief\n${part.description.trim() || "(none)"}`,
+    `## Part brief\n${brief || "(none)"}`,
     `## Done when (${doneWhen})\n${checklist.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
     `## Builder evidence\n${evidence?.trim() || "(the PR body has no Evidence section)"}`,
     ...(verify !== undefined && verify.length > 0
@@ -1177,7 +1184,6 @@ export function buildQaPrompt(input: QaPromptInput): string {
           ]),
     ].join("\n"),
   );
-  if (memory) out.push(memorySection(memory));
   out.push(
     `## Verdict\nYour final message is strict JSON only, no prose and no code fence, with exactly ${checklist.length} ` +
       `item(s), one per item above in the order listed, \`text\` copied from the list. ` +
@@ -1647,8 +1653,6 @@ export interface QaRunDeps {
    * harness files there (MET-55). Returns env for the agent run. A throw is an error review.
    */
   prepare?: (worktree: string, runId: string, repo?: string) => Promise<Record<string, string>>;
-  /** The vaults, named in the QA prompt. */
-  memory?: AgentMemory;
   /**
    * Aborted by a pause: the tests and the QA agent are stopped, no review is posted and
    * the worktree in use is kept for the loop to record. The result is then `cancelled`.
@@ -2058,7 +2062,6 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
                       ? {}
                       : { app: appInput }
                     : { apps: appsInput }),
-                  ...(deps.memory ? { memory: deps.memory } : {}),
                   ...(input.evidence?.[part.id] === undefined
                     ? {}
                     : { evidence: input.evidence[part.id] }),

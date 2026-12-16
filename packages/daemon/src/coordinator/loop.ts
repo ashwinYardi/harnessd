@@ -133,6 +133,7 @@ import {
   sharedFiles,
 } from "./parent-slots.ts";
 import {
+  blockedReason,
   formatPlanMarkdown,
   MAX_REPLANS,
   type PartPlanRecord,
@@ -3371,12 +3372,30 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               ...runEnvs.get(entry.issueId),
             })
               .replace(/\s+/g, " ")
-              .slice(0, 300);
+              .slice(0, 2000);
+      const blockedRaw =
+        planWrong === undefined &&
+        result.status === "ok" &&
+        kindOf(entry.role, config.roles) === "builder" &&
+        entry.worktree !== ""
+          ? blockedReason(result.finalText)
+          : undefined;
+      const blocked =
+        blockedRaw === undefined
+          ? undefined
+          : maskEnvSecrets(blockedRaw, {
+              ...process.env,
+              ...options.env,
+              ...runEnvs.get(entry.issueId),
+            })
+              .replace(/\s+/g, " ")
+              .slice(0, 2000);
       if (
         result.status === "ok" &&
         kindOf(entry.role, config.roles) !== "qa" &&
         entry.worktree !== "" &&
-        planWrong === undefined
+        planWrong === undefined &&
+        blocked === undefined
       ) {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
@@ -3491,6 +3510,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               .slice(0, 300);
           }
         }
+      }
+      if (blocked !== undefined) {
+        outcome = { ...result, status: "error", error: `builder blocked: ${blocked}` };
+        log(`${entry.issueKey}: builder blocked: ${blocked}`);
       }
       partFailure.get(entry)?.(outcome.status);
       const partLevel = runPartLevels.get(entry.issueId);

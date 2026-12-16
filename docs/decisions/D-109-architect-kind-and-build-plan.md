@@ -45,6 +45,17 @@ The builder prompt holds these rules after the brief:
 - QA of a part whose body has **Do not touch** gets one more item, `Plan`, before `Verify`. `Plan` passes only when the change keeps to the plan: it edits only the Files (or a file with a `Scope:` line), adds each Signature, has each Tests-first test, and leaves each Do-not-touch entry unchanged.
 - The QA prompt holds the part body, so it holds the plan.
 
+### Prompt rules
+
+- The grill, plan and re-plan prompts send a one-line index of every decision record. They inline only the records the issue names and the records those amend or are amended by. The prompt says: "Read any other record by its path before you rely on it."
+- Prompt data comes first: spec, decision index, inlined records, glossary, issue and grill calls. The rules follow. The reply JSON shape is the last block.
+- The builder prompt says that the plan and the prompt win over AGENTS.md, CLAUDE.md and skills. The builder changes only the files in Files. It may add a test helper, a fixture or docs with a `Scope:` line.
+- The builder must not delete, skip or weaken an existing test. It changes an existing test only when the plan names it. It does not hard-code values to pass a test.
+- The builder stops with `plan wrong: <reason>` when the plan is wrong or unclear. It stops with `blocked: <reason>` when the environment fails. Each marker starts its own line. `plan wrong:` wins when both are present.
+- The reviewer of a part with a plan treats design points the plan sets as nits. A finding that asks the builder to break the plan becomes `plan wrong:` on a review send-back.
+- The plan asks each `tests` entry to name its inputs and the expected value or error.
+- The QA prompt has no Memory section and no grill calls. It lists Done-when items and Verify commands once.
+
 ## Why
 
 A strong model plans and a cheap model builds. A cheap builder makes poor design choices, so the plan must leave none. A builder that finds a wrong plan must not guess: the planner fixes the plan. QA must check that the build kept to the plan, not only the Done-when items.

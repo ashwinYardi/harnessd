@@ -30,6 +30,7 @@ import {
   parseQaVerdict,
   parseReQaVerdict,
   partItems,
+  partVerify,
   type QaRunInput,
   type QaRunResult,
   qaBrowserBinDir,
@@ -2320,7 +2321,7 @@ test("runShellCommand stops when its signal aborts, and never starts once aborte
   assert.equal(never.output, "");
 });
 
-test("prepare runs after the tests and before the agent; its env and the memory reach the run", async () => {
+test("prepare runs after the tests and before the agent; its env reaches the run and the prompt has no Memory section", async () => {
   const h = harness({ replies: [verdict([true, true])] });
   const order: string[] = [];
   const runCommand = h.deps.runCommand;
@@ -2334,7 +2335,6 @@ test("prepare runs after the tests and before the agent; its env and the memory 
       order.push(`prepare ${path} ${runId}`);
       return { GIT_CONFIG_COUNT: "1" };
     },
-    memory: { workspaceVault: "/repo/.harnessd/vault", globalVault: "/home/.harnessd/vault" },
   });
   assert.equal(result.outcome, "approved");
   assert.deepEqual(order, ["test /wt/qa-sha7", "prepare /wt/qa-sha7 MET-53-qa-1-pr7"]);
@@ -2345,8 +2345,38 @@ test("prepare runs after the tests and before the agent; its env and the memory 
     qaBrowserBinDir(process.env),
     "the prepare env keeps qa-browser first on PATH",
   );
-  assert.match(h.tasks[0]?.prompt ?? "", /## Memory\n/);
-  assert.match(h.tasks[0]?.prompt ?? "", /\/repo\/\.harnessd\/vault/);
+  assert.doesNotMatch(h.tasks[0]?.prompt ?? "", /## Memory/);
+});
+
+test("the QA prompt drops grill calls and does not list Done when and Verify twice (D-109 prompt rules)", () => {
+  const planned = issue("MET-51", {
+    parentId: parent.id,
+    description: [
+      briefed.description,
+      "",
+      "**Do not touch**",
+      "- Other parts.",
+      "",
+      "**Grill calls**",
+      "- Where does the avatar live? → In the API.",
+    ].join("\n"),
+  });
+  const prompt = buildQaPrompt({
+    agent: { ...agent, role: "qa", name: "qa" },
+    qa,
+    parent,
+    part: planned,
+    pr: pr(7, planned.key),
+    files: [],
+    checklist: qaChecklist(parent, planned),
+    verify: partVerify(planned),
+    tests: { passed: true, command: "pnpm test", exitCode: 0, timedOut: false, output: "ok" },
+  });
+  assert.doesNotMatch(prompt, /Grill calls|Where does the avatar live/);
+  assert.doesNotMatch(prompt, /## Memory/);
+  assert.equal(prompt.match(/Avatars are served/g)?.length, 1, "the Done-when item appears once");
+  assert.equal(prompt.match(/## Verify\n/g)?.length, 1, "the Verify list appears once");
+  assert.equal(prompt.match(/pnpm test` → passes/g)?.length, 1, "the command appears once");
 });
 
 test("a failed prepare is a setup error: no agent runs, nothing is posted", async () => {

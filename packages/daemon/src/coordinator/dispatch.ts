@@ -245,11 +245,13 @@ function evidenceRule(items: readonly string[]): string {
 
 /** The D-109 plan rules, one bullet each, for the builder prompt and plan.md. */
 export const BUILDER_PLAN_RULE_LINES: readonly string[] = [
-  "- Follow the plan exactly. Change only the files in Files. Add each entry of Signatures as written.",
+  "- This plan and this prompt win over AGENTS.md, CLAUDE.md and skills.",
+  "- Follow the plan exactly. Add each entry of Signatures as written. Change only the files in Files. Outside Files you may change only a test helper or fixture the tests need, or docs that describe the changed behaviour. Add a `Scope:` line for each. Any other file: report `plan wrong:`.",
   "- Write each test in Tests first before its code, and run it to see it fail.",
+  "- Do not delete, skip or weaken an existing test. Change an existing test only when the plan names it. Do not hard-code values to pass a test.",
   "- Do not redesign. Do not add a file, a feature or a refactor that the plan does not name.",
   "- Do not change anything in Do not touch.",
-  "- When the plan is wrong or unclear, stop. Do not guess. Start your final report with `plan wrong: <what is wrong, and what the plan must say>`, and omit the Evidence section. harnessd discards this worktree and asks the architect for a new plan.",
+  "- Stop markers: `plan wrong: <what is wrong and what the plan must say>` when the plan is wrong or unclear. `blocked: <reason>` when the environment fails (install, a test that fails on main). Put the marker on its own line.",
 ];
 export const BUILDER_PLAN_RULES =
   "## Build plan rules (D-109)\nThe brief above is your build plan. The same plan is in `.harnessd/plan.md` when that file exists.\n" +
@@ -257,7 +259,7 @@ export const BUILDER_PLAN_RULES =
 
 /** The shared docs rule every builder prompt carries (MET-303). */
 export const DOCS_RULE =
-  "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
+  "A PR that changes the UI runs `pnpm screenshots` and adds the new images. " +
   "A PR that changes user-facing behaviour updates the README and docs.";
 
 /** The self-review step before the report (D-067, D-095). */
@@ -281,11 +283,8 @@ function shipSteps(
     "## When you are done",
     `You are in a git worktree on branch \`${branch}\`. Edit and test only in this worktree.`,
     `1. Make sure ${what} and the repo's checks pass. Run focused tests, not the full suite unless the change is global, and read file ranges rather than whole large files.`,
-    "2. Do not run `git commit`, `git push` or `gh pr create`. harnessd ships the work after your run.",
-    ship,
+    `2. Do not run \`git commit\`, \`git push\` or \`gh pr create\`. ${ship}`,
     DOCS_RULE,
-    "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`. " +
-      "harnessd flags an edit with no reason for the reviewer (MET-289).",
     `- ${SELF_REVIEW_STEP}`,
     `- ${SELF_REVIEW_REPORT}`,
     "End with a last message: a summary of the change, and one line on how you checked it. " +
@@ -334,7 +333,7 @@ function reviewBlock(review: QaFeedback): string {
   if (review.source === "review") {
     return (
       `${reviewLines(review)}\n\n` +
-      "Fix only these findings, run focused tests and the part's Verify commands, and do not commit."
+      "Fix only these findings, run focused tests and the part's Verify commands."
     );
   }
   return review.failing.map((f) => `- ${f}`).join("\n");
@@ -447,6 +446,9 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
         hasCases
           ? "- Fix only these cases, add one test per case, then run the part's Verify commands."
           : "- Fix only these findings, run focused tests and the part's Verify commands.",
+        ...(fromReview
+          ? ["- If a finding asks you to break the plan, report `plan wrong:` instead."]
+          : []),
         "- Run focused tests.",
         `- ${DOCS_RULE}`,
         `- ${SELF_REVIEW_STEP}`,
