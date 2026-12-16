@@ -629,7 +629,7 @@ const issueWrites = issueRoutes(
 const ok = (id: string, detail: string): Check => ({ id, state: "ok", detail, fix: "" });
 // --setup starts with Claude Code missing and Codex signed out; Install fixes the first.
 let claudeInstalled = !setup;
-/** Grok Build is installed and signed in by default; --setup shows its installer command (MET-1090). */
+/** Grok Build is installed and signed in by default; --setup shows it missing (MET-1090). */
 const grokInstalled = !setup;
 const harnessChecks = (): Check[] => [
   claudeInstalled

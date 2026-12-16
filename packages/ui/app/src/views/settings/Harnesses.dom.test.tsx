@@ -53,8 +53,8 @@ const missingCard = (id: string, name: string) => ({
   commands: { install: `npm install -g @${id}/cli`, update: "", signin: "" },
 });
 
-/** The official Grok Build installer command to copy when the CLI is missing (MET-1090). */
-const GROK_INSTALL = "curl -fsSL https://x.ai/cli/install.sh | bash";
+/** The daemon's npm install command for Grok Build, which its Install action runs (D-108). */
+const GROK_INSTALL = "npm install -g @xai-official/grok";
 
 /** A found card whose sign-in check failed. */
 const signedOutCard = (id: string, name: string) => {
@@ -87,6 +87,8 @@ let limitReads: string[];
 let holdEnd: "ended" | "no_hold" | "fail";
 let holdEndCalls: string[];
 let endedHolds: string[];
+/** POST /api/harnesses/<id>/install: the harness ids the card's Install action called. */
+let installCalls: string[];
 /** POST /api/harnesses/<id>/recheck: the answers, the calls, and a gate for the in-flight state. */
 let recheckAnswers: Record<string, RecheckAnswer | "fail">;
 let recheckCalls: string[];
@@ -155,6 +157,19 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
     endedHolds.push(holdEndId);
     return json({ harness: holdEndId, ended: true, hold: null, endedAt: ahead(0) });
   }
+  const installId = /^\/api\/harnesses\/([^/]+)\/install$/.exec(path)?.[1];
+  if (installId !== undefined) {
+    installCalls.push(installId);
+    return json({
+      id: "job-install",
+      harness: installId,
+      action: "install",
+      command: GROK_INSTALL,
+      state: "running",
+      lines: [],
+      startedAt: new Date().toISOString(),
+    });
+  }
   const recheckId = /^\/api\/harnesses\/([^/]+)\/recheck$/.exec(path)?.[1];
   if (recheckId !== undefined) {
     recheckCalls.push(recheckId);
@@ -211,6 +226,7 @@ beforeEach(() => {
   holdEnd = "ended";
   holdEndCalls = [];
   endedHolds = [];
+  installCalls = [];
   recheckCalls = [];
   recheckGate = undefined;
   missingChecks = [];
@@ -894,21 +910,20 @@ test("the grok card shows found, version, path and signed-in state as Ready", as
   expect(grok.textContent).toContain("Yes, with the CLI");
 });
 
-test("a missing grok card shows the installer command to copy, no Install button and Recheck", async () => {
+test("a missing grok card shows its npm command and the Install action, not the manual installer block", async () => {
   missingChecks = ["grok"];
   await render();
   const grok = cardOf("grok");
   expect(grok.textContent).toContain("Not found");
-  expect(grok.textContent).toContain(GROK_INSTALL);
-  expect(grok.textContent).toContain(
-    "Run the official installer in a terminal, then press Recheck.",
-  );
-  const buttons = [...grok.querySelectorAll<HTMLButtonElement>("button")];
-  expect(buttons.some((b) => b.getAttribute("aria-label") === "Copy the installer command")).toBe(
-    true,
-  );
-  expect(buttons.some((b) => b.textContent?.trim() === "Install")).toBe(false);
-  expect(buttons.filter((b) => b.textContent?.trim() === "Recheck")).toHaveLength(2);
+  expect(grok.textContent).toContain(`Runs ${GROK_INSTALL}`);
+  expect(grok.textContent).not.toContain("Run the official installer in a terminal");
+  expect(grok.querySelector('[aria-label="Copy the installer command"]')).toBeNull();
+  const install = buttonOf(grok, "Install");
+  await act(async () => {
+    install.click();
+  });
+  await settle();
+  expect(installCalls).toEqual(["grok"]);
 });
 
 test("a signed-out grok card shows Not signed in and the normal Sign in action", async () => {

@@ -136,7 +136,7 @@ const ACTION_TEXT: Record<HarnessAction, string> = {
 };
 
 /** Harnesses with no app install: their card copies the installer command instead (D-026, D-037). */
-const MANUAL_INSTALL: ReadonlySet<SetupHarnessId> = new Set(["opencode", "antigravity", "grok"]);
+const MANUAL_INSTALL: ReadonlySet<SetupHarnessId> = new Set(["opencode", "antigravity"]);
 
 /** Copy with a quiet confirmation: the label reads "Copied" for a moment. */
 function CopyButton({ text, label }: { text: string; label: string }) {
@@ -773,7 +773,7 @@ function HarnessCardView({
   const s = harnessSummary(card.id, card.checks);
   // OpenCode has no app install (the installer is copied) and signs in per provider (MET-93).
   const perProvider = card.id === "opencode";
-  /** A harness with no app install copies its installer command instead (D-037, MET-1090). */
+  /** OpenCode and Antigravity have no app install, so their card copies the installer (D-037). */
   const manualInstall = MANUAL_INSTALL.has(card.id);
   // Red only for a harness an agent uses: an unused one blocks nothing, so it shows amber.
   const tone = !card.required && (s.state === "fail" || s.state === "missing") ? "warn" : s.state;
