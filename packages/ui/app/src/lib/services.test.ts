@@ -37,6 +37,10 @@ test("each harness shows its maker's logo: Claude, OpenAI and OpenCode", () => {
   assert.equal(harnessService("nope"), undefined);
 });
 
+test("Grok Build has no Simple Icons icon, so its card shows the name only (MET-1090)", () => {
+  assert.equal(harnessService("grok"), undefined);
+});
+
 test("each service connection shows its logo; port and skills show none", () => {
   assert.equal(connectionService("github"), "github");
   assert.equal(connectionService("linear"), "linear");

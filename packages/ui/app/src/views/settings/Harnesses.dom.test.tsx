@@ -53,6 +53,22 @@ const missingCard = (id: string, name: string) => ({
   commands: { install: `npm install -g @${id}/cli`, update: "", signin: "" },
 });
 
+/** The official Grok Build installer command to copy when the CLI is missing (MET-1090). */
+const GROK_INSTALL = "curl -fsSL https://x.ai/cli/install.sh | bash";
+
+/** A found card whose sign-in check failed. */
+const signedOutCard = (id: string, name: string) => {
+  const base = card(id, name);
+  return {
+    ...base,
+    checks: base.checks.map((check) =>
+      check.id === `harness.${id}.auth`
+        ? { ...check, state: "fail", detail: "not signed in" }
+        : check,
+    ),
+  };
+};
+
 const CODEX_RESET = ahead(2 * hour);
 const WEEK_RESET = ahead(5 * 24 * hour);
 const HOLD_UNTIL = ahead(3 * hour);
@@ -156,7 +172,14 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
           ? missingCard("opencode", "OpenCode")
           : card("opencode", "OpenCode"),
         card("antigravity", "Antigravity"),
-        card("grok", "Grok"),
+        missingChecks.includes("grok")
+          ? {
+              ...missingCard("grok", "Grok"),
+              commands: { ...missingCard("grok", "Grok").commands, install: GROK_INSTALL },
+            }
+          : signedOutChecks.includes("grok")
+            ? signedOutCard("grok", "Grok")
+            : card("grok", "Grok"),
       ],
     });
   }
@@ -178,6 +201,8 @@ let container: HTMLDivElement | undefined;
 let root: Root | undefined;
 /** Harness ids whose GET /api/harnesses checks come back missing: the CLI is not on PATH. */
 let missingChecks: string[] = [];
+/** Harness ids whose GET /api/harnesses card is found but not signed in. */
+let signedOutChecks: string[] = [];
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -189,6 +214,7 @@ beforeEach(() => {
   recheckCalls = [];
   recheckGate = undefined;
   missingChecks = [];
+  signedOutChecks = [];
   // The full answer each Recheck gives; the `recheck` events are covered by the shared
   // client's own tests, so the panel's rendering reads from the answer here.
   recheckAnswers = {
@@ -854,4 +880,43 @@ test("under reduced motion a pressed Recheck all keeps its size: the press scale
 test("reduced motion shows each end state at once: every Harnesses motion is a token the rule stops", async () => {
   await render();
   expectReducedMotion(container, 20);
+});
+
+// --- MET-1090: the Grok Build card -------------------------------------------------------
+
+test("the grok card shows found, version, path and signed-in state as Ready", async () => {
+  await render();
+  const grok = cardOf("grok");
+  expect(grok.textContent).toContain("Grok");
+  expect(grok.textContent).toContain("Ready");
+  expect(grok.textContent).toContain("1.0.0");
+  expect(grok.textContent).toContain("/bin/grok");
+  expect(grok.textContent).toContain("Yes, with the CLI");
+});
+
+test("a missing grok card shows the installer command to copy, no Install button and Recheck", async () => {
+  missingChecks = ["grok"];
+  await render();
+  const grok = cardOf("grok");
+  expect(grok.textContent).toContain("Not found");
+  expect(grok.textContent).toContain(GROK_INSTALL);
+  expect(grok.textContent).toContain(
+    "Run the official installer in a terminal, then press Recheck.",
+  );
+  const buttons = [...grok.querySelectorAll<HTMLButtonElement>("button")];
+  expect(buttons.some((b) => b.getAttribute("aria-label") === "Copy the installer command")).toBe(
+    true,
+  );
+  expect(buttons.some((b) => b.textContent?.trim() === "Install")).toBe(false);
+  expect(buttons.filter((b) => b.textContent?.trim() === "Recheck")).toHaveLength(2);
+});
+
+test("a signed-out grok card shows Not signed in and the normal Sign in action", async () => {
+  signedOutChecks = ["grok"];
+  await render();
+  const grok = cardOf("grok");
+  expect(grok.textContent).toContain("Not signed in");
+  expect(buttonOf(grok, "Sign in")).toBeDefined();
+  // Grok signs in once per harness: no OpenCode provider rows.
+  expect(grok.querySelector('[data-slot="provider-list"]')).toBeNull();
 });

@@ -629,6 +629,8 @@ const issueWrites = issueRoutes(
 const ok = (id: string, detail: string): Check => ({ id, state: "ok", detail, fix: "" });
 // --setup starts with Claude Code missing and Codex signed out; Install fixes the first.
 let claudeInstalled = !setup;
+/** Grok Build is installed and signed in by default; --setup shows its installer command (MET-1090). */
+const grokInstalled = !setup;
 const harnessChecks = (): Check[] => [
   claudeInstalled
     ? ok("harness.claude-code.cli", "2.1.4 (Claude Code) (/opt/homebrew/bin/claude)")
@@ -676,6 +678,30 @@ const harnessChecks = (): Check[] => [
       }
     : ok("harness.opencode.auth", "signed in (1 provider)"),
   ok("harness.opencode.version", "1.9.0 has no known problems"),
+  grokInstalled
+    ? ok("harness.grok.cli", "1.0.112 (/opt/bin/grok)")
+    : {
+        id: "harness.grok.cli",
+        state: "missing",
+        detail: "grok is not on PATH",
+        fix: "Install it: npm install -g @xai-official/grok",
+      },
+  grokInstalled
+    ? ok("harness.grok.auth", "signed in")
+    : {
+        id: "harness.grok.auth",
+        state: "missing",
+        detail: "not checked",
+        fix: "Fix harness.grok.cli first.",
+      },
+  grokInstalled
+    ? ok("harness.grok.version", "1.0.112 has no known problems")
+    : {
+        id: "harness.grok.version",
+        state: "missing",
+        detail: "not checked",
+        fix: "Fix harness.grok.cli first.",
+      },
 ];
 // Linear and Slack read the real secret store in the scratch folder (MET-33). A key that
 // contains "bad" is rejected, so the error state can be shown.
@@ -1176,6 +1202,7 @@ const setupApi = setupRoutes({
     HARNESSD_OPENCODE_BIN: "/opt/bin/opencode",
     HARNESSD_CLAUDE_BIN: "/opt/bin/claude",
     HARNESSD_CODEX_BIN: "/opt/bin/codex",
+    HARNESSD_GROK_BIN: "/opt/bin/grok",
   },
   // Codex's model/list answer (MET-343): one model names its own effort levels. The last
   // one stands for a hidden model, listed after the visible ones (MET-1040).

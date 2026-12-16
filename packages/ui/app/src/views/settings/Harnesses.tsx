@@ -135,6 +135,9 @@ const ACTION_TEXT: Record<HarnessAction, string> = {
   signin: "Sign in",
 };
 
+/** Harnesses with no app install: their card copies the installer command instead (D-026, D-037). */
+const MANUAL_INSTALL: ReadonlySet<SetupHarnessId> = new Set(["opencode", "antigravity", "grok"]);
+
 /** Copy with a quiet confirmation: the label reads "Copied" for a moment. */
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
@@ -770,6 +773,8 @@ function HarnessCardView({
   const s = harnessSummary(card.id, card.checks);
   // OpenCode has no app install (the installer is copied) and signs in per provider (MET-93).
   const perProvider = card.id === "opencode";
+  /** A harness with no app install copies its installer command instead (D-037, MET-1090). */
+  const manualInstall = MANUAL_INSTALL.has(card.id);
   // Red only for a harness an agent uses: an unused one blocks nothing, so it shows amber.
   const tone = !card.required && (s.state === "fail" || s.state === "missing") ? "warn" : s.state;
   const busy = job?.state === "running";
@@ -872,7 +877,7 @@ function HarnessCardView({
             {s.warning}. Update now to fix it.
           </p>
         )}
-        {perProvider && !s.found && card.commands.install && (
+        {manualInstall && !s.found && card.commands.install && (
           <div className="grid gap-1.5">
             <p className="text-muted-foreground text-xs">
               Run the official installer in a terminal, then press Recheck.
@@ -898,14 +903,14 @@ function HarnessCardView({
         <RecheckFacts run={recheckRun} />
         <BinaryPath card={card} onSaved={onRecheck} />
       </CardContent>
-      {/* OpenCode with no CLI has no action here: the installer block above is its action. */}
-      {!(perProvider && !s.found) && (
+      {/* A manual-install harness with no CLI has no action here: the installer block above is its action. */}
+      {!(manualInstall && !s.found) && (
         <CardFooter className="flex-wrap">
           {(["install", "update", "signin"] as const).map((action) => {
             // Each button shows only when it can help: Sign in only while signed out.
             const show =
               action === "install"
-                ? !s.found && !perProvider
+                ? !s.found && !manualInstall
                 : action === "signin"
                   ? s.found && !s.signedIn && !perProvider
                   : s.found;
@@ -1395,8 +1400,8 @@ export function Harnesses({
           }
           word="No harnesses"
         >
-          The daemon reported no harness CLIs. Install Claude Code, Codex or OpenCode, then press
-          Recheck.
+          The daemon reported no harness CLIs. Install Claude Code, Codex, OpenCode, Antigravity or
+          Grok Build, then press Recheck.
         </StateNote>
       </div>
     );
