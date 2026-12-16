@@ -1,2 +1,2 @@
-{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"},"output":"Permission denied"}}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DENIED","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"},"error":"Permission denied"}}}
 {"event":"result","result":{"status":"SUCCESS","response":"Done","num_turns":1}}

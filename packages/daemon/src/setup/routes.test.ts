@@ -40,6 +40,7 @@ import {
   MODEL_CHECK_TURNS,
   MODELS_CACHE_MS,
   type ModelCheckRun,
+  parseAntigravityModels,
   type SetupOptions,
   setupRoutes,
   spawnRunner,
@@ -3555,6 +3556,35 @@ test("GET /api/harnesses/antigravity/models uses agy's model listing", async () 
       effort: ["none", "low", "medium", "high", "xhigh", "max"],
     });
     assert.deepEqual(calls, [["/opt/bin/agy", "models"]]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/antigravity/models parses space-aligned agy listings", async () => {
+  const listing =
+    "Available models:\n" +
+    "MODEL ID                    DISPLAY NAME\n" +
+    "\n" +
+    "gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\n" +
+    "gemini-4-neon-high            Gemini 4 Neon (High)   \n" +
+    "gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\n" +
+    "gemini-only\n";
+  const s = await serve({
+    env: { HARNESSD_AGY_BIN: "/opt/bin/agy" },
+    isExecutable: async (path) => path === "/opt/bin/agy",
+    exec: async () => ({ code: 0, stdout: listing, stderr: "" }),
+  });
+  try {
+    assert.deepEqual(await s.get("/api/harnesses/antigravity/models"), {
+      models: ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-only"],
+      effort: ["none", "low", "medium", "high", "xhigh", "max"],
+    });
+    assert.deepEqual(parseAntigravityModels(listing), [
+      { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+      { id: "gemini-only", name: "gemini-only" },
+    ]);
   } finally {
     await s.close();
   }

@@ -64,6 +64,32 @@ test("agy refuses a tool even when the process exits zero", async () => {
   assert.equal(events.filter((e) => e.type === "tool" && e.status === "error").length, 1);
 });
 
+test("agy treats a named tool denial as a refusal even before a successful result", async () => {
+  const { events, result } = await run("named-denial");
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.status, "error");
+  assert.equal(result.error, "tool refused: run_command");
+  assert.ok(
+    events.some((e) => e.type === "tool" && e.name === "run_command" && e.status === "error"),
+  );
+});
+
+test("agy does not treat Permission denied in successful tool output as a refusal", async () => {
+  const { events, result } = await run("permission-output");
+  assert.equal(result.status, "ok");
+  assert.equal(result.error, undefined);
+  assert.ok(
+    events.some(
+      (e) =>
+        e.type === "tool" &&
+        e.name === "view_file" &&
+        e.status === "done" &&
+        e.result?.startsWith("Permission denied"),
+    ),
+  );
+  assert.equal(events.filter((e) => e.type === "tool" && e.status === "error").length, 0);
+});
+
 test("agy quota errors carry a reset time and the original diagnostic", async () => {
   const { result } = await run("usage-limit");
   assert.equal(result.status, "limited");

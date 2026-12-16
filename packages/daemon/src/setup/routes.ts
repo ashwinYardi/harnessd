@@ -332,6 +332,30 @@ export const OPENCODE_READ_TIMEOUT_MS = 30_000;
 /** How long a model list stays fresh. */
 export const MODELS_CACHE_MS = 5 * 60_000;
 
+/** `agy models` prints `id  Display Name` in aligned columns; a lone ID uses itself as name. */
+export function parseAntigravityModels(stdout: string): { id: string; name: string }[] {
+  const rows: { id: string; name: string }[] = [];
+  const seen = new Set<string>();
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === "") continue;
+    if (
+      /^(?:available\s+models?|model(?:\s+id)?|models?|id|slug|name|display(?:\s+name)?)(?:\s*:|\s+|$)/i.test(
+        line,
+      )
+    )
+      continue;
+    const match = /^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)(?:[ \t]+(.+))?$/.exec(line);
+    if (match?.[1] === undefined) continue;
+    const id = match[1];
+    const name = (match[2] ?? id).trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, name });
+  }
+  return rows;
+}
+
 /** One fact a Recheck read: its state and line, and the value `changed` compares. */
 interface FactRead {
   state: RecheckFact["state"];
@@ -822,14 +846,7 @@ export function setupRoutes(options: SetupOptions): {
     }
     const models =
       id === "antigravity"
-        ? [
-            ...new Set(
-              read.stdout.split(/\r?\n/).flatMap((line) => {
-                const model = /^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)\t/.exec(line)?.[1];
-                return model === undefined ? [] : [model];
-              }),
-            ),
-          ]
+        ? parseAntigravityModels(read.stdout).map((model) => model.id)
         : parseModels(read.stdout);
     if (models.length === 0) {
       return {

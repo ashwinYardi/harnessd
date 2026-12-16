@@ -190,7 +190,7 @@ const LIMIT = /\b429\b|quota|usage[ _-]limit|rate[ _-]?limit|resource_exhausted/
 const AUTH =
   /\b401\b|unauthori[sz]ed|authenticat(?:ion|e) (?:required|failed|timed out)|not (?:signed|logged) in|invalid (?:gemini )?api[ _-]key|sign[ -]in required/i;
 const REFUSED =
-  /permission denied|(?:tool|permission) (?:call |request )?(?:denied|rejected|refused)|not approved|blocked by (?:a )?permission|denied (?:the )?permission/i;
+  /permission denied|\btool\s+\S+\s+was\s+(?:denied|rejected|refused)\b|(?:tool|permission) (?:call |request )?(?:denied|rejected|refused)|not approved|blocked by (?:a )?permission|denied (?:the )?permission/i;
 
 function string(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -302,14 +302,22 @@ export class AntigravityParser implements LineParser {
     if (step.step_type === "tool") {
       const info = isRecord(step.tool_info) ? step.tool_info : {};
       const name = string(step.tool_name) ?? string(info.name) ?? "unknown";
-      const output = diagnostic(info.error) ?? diagnostic(step.error) ?? string(info.output);
+      const errorText = diagnostic(info.error) ?? diagnostic(step.error);
+      const output = errorText ?? string(info.output);
+      const state = string(step.state) ?? "";
+      const statusText = string(step.status) ?? string(info.status) ?? "";
+      const isError = step.is_error === true || info.is_error === true;
+      const failedState = /^(?:ERROR|FAILED|CANCELED)$/i.test(state);
+      const deniedState = [state, statusText].some((value) =>
+        /^(?:DENIED|REFUSED|PERMISSION[_-]?DENIED)$/i.test(value),
+      );
+      // Only structured error/denial fields or a failed result can mark a refusal.
+      // Successful tool output may legitimately contain words such as "Permission denied".
       const refused =
-        step.state === "DENIED" ||
-        step.state === "REFUSED" ||
-        (output !== undefined &&
-          REFUSED.test(output) &&
-          (step.state === "ERROR" || /^(?:permission|tool|blocked)/i.test(output)));
-      const failed = step.state === "ERROR" || step.state === "FAILED" || step.state === "CANCELED";
+        deniedState ||
+        (errorText !== undefined && REFUSED.test(errorText)) ||
+        ((failedState || isError) && output !== undefined && REFUSED.test(output));
+      const failed = state === "ERROR" || state === "FAILED" || state === "CANCELED";
       const status = refused || failed ? "error" : done ? "done" : "running";
       this.#tool(name, id, info.parameters ?? {}, status, output, refused);
       return;

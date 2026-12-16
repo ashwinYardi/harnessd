@@ -1,0 +1,2 @@
+{"event":"error","error":"Tool run_command was denied"}
+{"event":"result","result":{"conversation_id":"named-denial","status":"SUCCESS","response":"Done","num_turns":1}}
