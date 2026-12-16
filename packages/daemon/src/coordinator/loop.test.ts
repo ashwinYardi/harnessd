@@ -12145,6 +12145,7 @@ test("a re-plan with an L part moves the part to Needs input (D-109)", async () 
     ),
     linear.comments.map((comment) => comment.body).join("\n"),
   );
+});
 
 test("an agy part ships its worktree changes and records usage", async () => {
   const r = await shipRepo();
