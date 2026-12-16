@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
@@ -1913,6 +1913,55 @@ test("GET adoption names the linear.key detail and keyMissing when no key resolv
   } finally {
     await limitedDaemon.close();
     limited.app.close();
+  }
+});
+
+test("GET adoption answers keyMissing when the saved key file cannot be read (MET-1085 R1)", {
+  skip: process.getuid?.() === 0 ? "root reads any file" : false,
+}, async () => {
+  let keyFile = "";
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => {
+    keyFile = join(globalDir, "secrets", "linear.api_key");
+    return {
+      [join(globalDir, "projects", "app", "config.toml")]: [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n"),
+      [keyFile]: "lin_api_saved",
+    };
+  };
+  // The status check turns the read failure into the linear.key detail (status.ts lookup).
+  const detail = "could not read the secret: EACCES: permission denied";
+  const { app } = await makeApp({
+    files,
+    checks: async () => [
+      { id: "linear.key", state: "fail", detail, fix: "Fix the key named above." },
+      {
+        id: "linear.adopted",
+        state: "missing",
+        detail: "not checked",
+        fix: "Fix linear.key first.",
+      },
+    ],
+  });
+  await chmod(dirname(keyFile), 0o700);
+  await chmod(keyFile, 0o000);
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(answer.status, 200);
+    const body = (await answer.json()) as Record<string, unknown>;
+    assert.equal(body.adopted, false);
+    assert.equal(body.keyMissing, true);
+    assert.match(String(body.reason), /EACCES/);
+  } finally {
+    await chmod(keyFile, 0o600);
+    await daemon.close();
+    app.close();
   }
 });
 

@@ -2162,14 +2162,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     );
   };
 
-  /** Whether a Linear key resolves for the Project, by the same chain as linearKeyFor. */
+  /**
+   * Whether a Linear key resolves for the Project, by the same chain as linearKeyFor. Any read
+   * failure, a raw fs error such as EACCES too, counts as no key, as the linear.key check reads
+   * it (MET-1085 R1).
+   */
   const linearKeyResolves = async (unit: Unit): Promise<boolean> => {
     try {
-      await linearKeyFor(unit);
-      return true;
-    } catch (error) {
-      if (error instanceof HttpError) return false;
-      throw error;
+      return (await secrets.value("linear.api_key", unit.spec.name)) !== undefined;
+    } catch {
+      return false;
     }
   };
 
