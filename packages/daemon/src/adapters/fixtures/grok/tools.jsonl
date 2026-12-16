@@ -1,0 +1,8 @@
+{"type":"text","data":"Checking tests."}
+{"type":"tool_call","toolCallId":"call_1","title":"Run tests","kind":"execute","status":"in_progress","toolName":"run_terminal_cmd","rawInput":{"command":"pnpm test"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_1","status":"completed","content":[],"rawOutput":{"stdout":"ok","exitCode":0},"locations":[]}
+{"type":"tool_call","toolCallId":"call_2","title":"Read config","kind":"read","status":"in_progress","toolName":"read_file","rawInput":{"path":"src/a.ts"},"content":[],"locations":[]}
+{"type":"tool_call_update","toolCallId":"call_2","status":"completed","content":[{"type":"content","content":{"type":"text","text":"export const x = 1;"}}],"locations":[]}
+{"type":"text","data":"Tests pass."}
+{"type":"usage","messageId":"resp_2","stopReason":"end_turn","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":1,"reasoning_tokens":0}}
+{"type":"end","stopReason":"end_turn","sessionId":"sess-grok-tools","cwd":"/work","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":1,"reasoning_tokens":0},"num_turns":2}

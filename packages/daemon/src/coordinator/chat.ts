@@ -79,6 +79,7 @@ export const CHAT_HARNESSES: readonly HarnessId[] = [
   "codex",
   "opencode",
   "antigravity",
+  "grok",
 ];
 
 /** One chat turn's wall-clock budget. A session stays open across turns. */
@@ -166,6 +167,8 @@ export interface CoordinatorChatOptions {
   /** The configured `opencode` binary; defaults to $HARNESSD_OPENCODE_BIN, then `opencode`. */
   opencodeBin?: string;
   antigravityBin?: string;
+  /** The configured `grok` binary; defaults to $HARNESSD_GROK_BIN, then `grok`. */
+  grokBin?: string;
   /** `--permission-mode` for the live Claude Code session (D-076). */
   permissionMode?: string;
   /** Adds `--dangerously-skip-permissions` to the live session (D-076). */
@@ -1144,7 +1147,7 @@ function createThreadChat(
     await previous.stop();
   }
 
-  /** One turn on today's per-turn CLI process (Codex and OpenCode, D-107). */
+  /** One turn on today's per-turn CLI process (Codex, OpenCode and Grok; D-107, D-108). */
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const { prompt, resume } = await prepareTurn(t, live, text);
@@ -1272,6 +1275,7 @@ function createThreadChat(
     }
     if (harness === "antigravity")
       return options.antigravityBin ?? env.HARNESSD_AGY_BIN?.trim() ?? "agy";
+    if (harness === "grok") return options.grokBin ?? env.HARNESSD_GROK_BIN ?? "grok";
     return options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude";
   }
 

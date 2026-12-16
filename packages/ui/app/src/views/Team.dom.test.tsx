@@ -2130,6 +2130,7 @@ test("Add fallback offers only installed harnesses not already in the order", as
       cardWith("codex", "ok"),
       cardWith("opencode", "missing"),
       cardWith("antigravity", "missing"),
+      cardWith("grok", "missing"),
     ],
   };
   await withChain(

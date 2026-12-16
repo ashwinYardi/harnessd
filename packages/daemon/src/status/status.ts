@@ -53,6 +53,14 @@ import {
   parseSemver,
   timedOut,
 } from "./detect.ts";
+import {
+  GROK_LOGIN_ARGS,
+  GROK_MIN_VERSION,
+  GROK_NPM_PACKAGE,
+  GROK_STATUS_ARGS,
+  GROK_UPDATE_ARGS,
+  parseGrokAuth,
+} from "./grok.ts";
 import { launchdPlistPath, parseServicePlist, wrapperExecPath } from "./launchd.ts";
 import {
   OPENCODE_AUTH_LIST,
@@ -347,7 +355,11 @@ interface HarnessSpec {
   envBin: string;
   /** How the CLI installs and updates: an npm package, or a command to copy and its own upgrade. */
   setup:
-    | { kind: "npm"; pkg: string }
+    | {
+        kind: "npm";
+        pkg: string /** argv after the binary that updates it; default npm @latest. */;
+        updateArgs?: readonly string[];
+      }
     | {
         kind: "self";
         /** The official installer, to copy into a terminal. */
@@ -472,6 +484,21 @@ const HARNESS_SPECS: Partial<Record<HarnessId, HarnessSpec>> = {
     login: "Run: opencode auth login <provider>",
     minVersion: OPENCODE_MIN_VERSION,
   },
+  grok: {
+    bin: "grok",
+    envBin: "HARNESSD_GROK_BIN",
+    setup: {
+      kind: "npm",
+      pkg: GROK_NPM_PACKAGE,
+      updateArgs: GROK_UPDATE_ARGS,
+    },
+    // `grok models` reports sign-in and lists models without spending tokens.
+    status: GROK_STATUS_ARGS,
+    signedIn: parseGrokAuth,
+    login: "Run: grok login",
+    loginArgs: [...GROK_LOGIN_ARGS],
+    minVersion: GROK_MIN_VERSION,
+  },
 };
 
 /** One setup command: the argv the daemon runs, and the text a person would type. */
@@ -513,10 +540,26 @@ export function harnessSetupSpec(harness: HarnessId): HarnessSetupSpec | undefin
     };
   }
   const pkg = spec.setup.pkg;
+  const install = {
+    cmd: "npm" as const,
+    args: ["install", "-g", pkg],
+    text: `npm install -g ${pkg}`,
+  };
+  if (spec.setup.updateArgs !== undefined) {
+    const args = [...spec.setup.updateArgs];
+    return {
+      bin: spec.bin,
+      install,
+      installText: install.text,
+      update: { args, text: [spec.bin, ...args].join(" ") },
+      login,
+      ...loginArgs,
+    };
+  }
   return {
     bin: spec.bin,
-    install: { cmd: "npm", args: ["install", "-g", pkg], text: `npm install -g ${pkg}` },
-    installText: `npm install -g ${pkg}`,
+    install,
+    installText: install.text,
     update: {
       cmd: "npm",
       args: ["install", "-g", `${pkg}@latest`],
@@ -547,16 +590,21 @@ export async function locateHarness(
 
 /** The fix that updates a harness CLI. */
 function updateFix(spec: HarnessSpec): string {
-  return spec.setup.kind === "npm"
-    ? `Run npm install -g ${spec.setup.pkg}@latest.`
-    : `Run: ${[spec.bin, ...spec.setup.updateArgs].join(" ")}`;
+  if (spec.setup.kind === "self") {
+    return `Run: ${[spec.bin, ...spec.setup.updateArgs].join(" ")}`;
+  }
+  if (spec.setup.updateArgs !== undefined) {
+    return `Run: ${[spec.bin, ...spec.setup.updateArgs].join(" ")}`;
+  }
+  return `Run npm install -g ${spec.setup.pkg}@latest.`;
 }
 
 /** The short update fix, as the auth and known-bad checks word it. */
 function updateItFix(spec: HarnessSpec): string {
-  return spec.setup.kind === "npm"
-    ? `Update it: npm i -g ${spec.setup.pkg}@latest`
-    : updateFix(spec);
+  if (spec.setup.kind === "npm" && spec.setup.updateArgs === undefined) {
+    return `Update it: npm i -g ${spec.setup.pkg}@latest`;
+  }
+  return updateFix(spec);
 }
 
 /** How old a limit read GET /api/status may reuse: the loop's read interval (D-078). */
@@ -640,7 +688,7 @@ function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
           `${p}.cli`,
           "warn",
           "harnessd has no checks for this harness yet",
-          "Use claude-code, codex, opencode or antigravity.",
+          "Use claude-code, codex, opencode, antigravity or grok.",
         ),
       ],
     };
@@ -677,9 +725,11 @@ function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
       const signed =
         harness === "antigravity" && ctx.env.GEMINI_API_KEY
           ? { state: "ok" as const, detail: "Gemini API key configured in the daemon environment" }
-          : res.code === 124
-            ? { state: "fail" as const, detail: `sign-in check ${timedOut(ctx.timeoutMs)}` }
-            : spec.signedIn(res.stdout, res.code, ctx.config);
+          : harness === "grok" && ctx.env.XAI_API_KEY?.trim()
+            ? { state: "ok" as const, detail: "XAI_API_KEY configured in the daemon environment" }
+            : res.code === 124
+              ? { state: "fail" as const, detail: `sign-in check ${timedOut(ctx.timeoutMs)}` }
+              : spec.signedIn(res.stdout, res.code, ctx.config);
       const auth =
         signed.state === "ok"
           ? ok(`${p}.auth`, signed.detail)

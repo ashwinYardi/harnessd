@@ -372,6 +372,10 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/harnesses/antigravity/path",
         "POST /api/harnesses/antigravity/signin",
         "POST /api/harnesses/antigravity/update",
+        "POST /api/harnesses/grok/install",
+        "POST /api/harnesses/grok/path",
+        "POST /api/harnesses/grok/signin",
+        "POST /api/harnesses/grok/update",
         "POST /api/projects/:project/harnesses/:id/models/check",
         // MET-1045: the read-only Docs routes, unscoped and scoped (D-093).
         "GET /api/docs",

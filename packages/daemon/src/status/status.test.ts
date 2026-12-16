@@ -519,6 +519,128 @@ test("OpenCode auth warns when no agent names a provider and none is signed in",
   );
 });
 
+const GROK_AGENT = '[linear]\nteam_id = "MET"\n\n[agents.backend]\nharness = "grok"\n';
+const GROK_MODELS_OUT = `You are not authenticated.
+
+Default model: grok-4.6
+
+Available models:
+  * grok-4.6 (default)
+  - grok-4.5
+`;
+
+async function grokWorld(config = GROK_AGENT) {
+  const w = await world(config);
+  w.bins.add("/bin/grok");
+  w.replies.set("/bin/grok --version", ok("grok 1.0.112 (87734434fd21)\n"));
+  w.replies.set("/bin/grok models", ok(GROK_MODELS_OUT));
+  return w;
+}
+
+test("Doctor checks grok installation, version and sign-in without spending tokens", async () => {
+  const w = await grokWorld();
+  const checks = await runStatus({ ...w.options, harnessesOnly: ["grok"] });
+  assert.equal(byId(checks, "harness.grok.cli").detail, "grok 1.0.112 (87734434fd21) (/bin/grok)");
+  assert.deepEqual(byId(checks, "harness.grok.version"), {
+    id: "harness.grok.version",
+    state: "ok",
+    detail: "1.0.112 has no known problems",
+    fix: "",
+  });
+  assert.deepEqual(byId(checks, "harness.grok.auth"), {
+    id: "harness.grok.auth",
+    state: "fail",
+    detail: "not signed in",
+    fix: "Run: grok login",
+  });
+  assert.equal(byId(checks, "harness.grok.worktree_write").state, "ok");
+  assert.deepEqual(
+    w.calls.filter((c) => c.startsWith("/bin/grok")),
+    ["/bin/grok --version", "/bin/grok models"],
+  );
+});
+
+test("grok auth is ok when logged in, and XAI_API_KEY counts as signed in masked", async () => {
+  const w = await grokWorld();
+  w.replies.set(
+    "/bin/grok models",
+    ok("You are logged in with private@example.com\n\nAvailable models:\n  * grok-4.6 (default)\n"),
+  );
+  const logged = await runStatus({ ...w.options, harnessesOnly: ["grok"] });
+  assert.deepEqual(byId(logged, "harness.grok.auth"), {
+    id: "harness.grok.auth",
+    state: "ok",
+    detail: "signed in",
+    fix: "",
+  });
+  assert.doesNotMatch(JSON.stringify(logged), /private@example\.com/);
+
+  w.options.env = { ...w.options.env, XAI_API_KEY: "xai-secret-value-123" };
+  w.replies.set("/bin/grok models", ok(GROK_MODELS_OUT));
+  const keyed = await runStatus({ ...w.options, harnessesOnly: ["grok"] });
+  assert.deepEqual(byId(keyed, "harness.grok.auth"), {
+    id: "harness.grok.auth",
+    state: "ok",
+    detail: "XAI_API_KEY configured in the daemon environment",
+    fix: "",
+  });
+  assert.doesNotMatch(JSON.stringify(keyed), /xai-secret-value-123/);
+});
+
+test("grok below 1.0.112, or with an unreadable version, warns with `grok update`", async () => {
+  const w = await grokWorld();
+  w.replies.set("/bin/grok --version", ok("grok 1.0.111 (abc)\n"));
+  const old = byId(
+    await runStatus({ ...w.options, harnessesOnly: ["grok"] }),
+    "harness.grok.version",
+  );
+  assert.deepEqual(
+    [old.state, old.detail, old.fix],
+    ["warn", "1.0.111 is below the minimum 1.0.112", "Run: grok update"],
+  );
+  assert.ok(!isBlocking(old));
+  w.replies.set("/bin/grok --version", ok("grok dev\n"));
+  const unknown = byId(
+    await runStatus({ ...w.options, harnessesOnly: ["grok"] }),
+    "harness.grok.version",
+  );
+  assert.deepEqual(
+    [unknown.state, unknown.detail, unknown.fix],
+    ["warn", "version unknown; the minimum is 1.0.112", "Run: grok update"],
+  );
+});
+
+test("a missing grok CLI names [harnesses.grok] bin and the install pill", async () => {
+  const w = await grokWorld();
+  w.bins.delete("/bin/grok");
+  const checks = await runStatus({ ...w.options, harnessesOnly: ["grok"] });
+  const cli = byId(checks, "harness.grok.cli");
+  assert.equal(cli.state, "missing");
+  assert.equal(cli.detail, "grok is not on PATH");
+  assert.match(cli.fix, /npm i -g @xai-official\/grok/);
+  assert.equal(byId(checks, "harness.grok.auth").detail, "not checked");
+});
+
+test("locateHarness finds grok by config bin, then HARNESSD_GROK_BIN, then PATH", async () => {
+  const isExecutable = async (p: string) => p.endsWith("/grok");
+  const env = { PATH: "/usr/bin:/opt/grok", HARNESSD_GROK_BIN: "/env/grok" };
+  const config = { harnesses: { grok: { bin: "/cfg/grok" } } } as never;
+  assert.deepEqual(await locateHarness("grok", { config, env, isExecutable }), {
+    path: "/cfg/grok",
+  });
+  assert.deepEqual(await locateHarness("grok", { config: undefined, env, isExecutable }), {
+    path: "/env/grok",
+  });
+  assert.deepEqual(
+    await locateHarness("grok", {
+      config: undefined,
+      env: { PATH: "/usr/bin:/opt/grok" },
+      isExecutable: async (p) => p === "/opt/grok/grok",
+    }),
+    { path: "/opt/grok/grok" },
+  );
+});
+
 test("GitHub: signed out, read-only access and no required checks", async () => {
   const w = await world();
   w.replies.set(

@@ -905,7 +905,7 @@ test("a chat with no Project keeps the per-repo shim with no HARNESSD_PROJECT", 
   await idle(h.chat);
 });
 
-for (const harness of ["codex", "opencode"] as const) {
+for (const harness of ["codex", "opencode", "grok"] as const) {
   test(`a ${harness} chat runs in the owner's checkout with the ctl shim first on PATH (D-077)`, async () => {
     const { home, repo } = await tempRoot();
     const h = makeChat({ home, repo, harness });

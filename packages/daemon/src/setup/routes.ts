@@ -80,6 +80,7 @@ import {
   codexModelList,
   createCodexAdapter,
 } from "../adapters/codex.ts";
+import { createGrokAdapter, GROK_CAPABILITIES } from "../adapters/grok.ts";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { createOpenCodeAdapter, OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
@@ -99,6 +100,7 @@ import { createWorkflowStore, workflowRolesInUse } from "../coordinator/workflow
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
+import { parseGrokLoginPrompt, parseGrokModels } from "../status/grok.ts";
 import {
   OPENCODE_AUTH_LIST,
   OPENCODE_MODELS,
@@ -278,6 +280,7 @@ export const MODEL_CHECK_TURNS: Record<SetupHarnessId, number> = {
   codex: 1,
   opencode: 2,
   antigravity: 1,
+  grok: 1,
 };
 /** MET-1040: the model check route. Each Project serves its own (app.ts). */
 export const MODEL_CHECK_PATH = "/api/harnesses/:id/models/check";
@@ -296,7 +299,9 @@ export const adapterModelCheckRun: ModelCheckRun = (harness, bin, task, cwd) => 
         ? createCodexAdapter({ bin })
         : harness === "antigravity"
           ? createAntigravityAdapter({ bin })
-          : createOpenCodeAdapter({ bin });
+          : harness === "grok"
+            ? createGrokAdapter({ bin })
+            : createOpenCodeAdapter({ bin });
   return adapter.start(task, cwd).result;
 };
 
@@ -374,6 +379,7 @@ const SETUP_CAPABILITIES: Record<SetupHarnessId, HarnessCapabilities> = {
   codex: CODEX_CAPABILITIES,
   opencode: OPENCODE_CAPABILITIES,
   antigravity: AGY_CAPABILITIES,
+  grok: GROK_CAPABILITIES,
 };
 
 /** The real runner: no shell, inherited environment, killed after ten minutes. */
@@ -702,7 +708,7 @@ export function setupRoutes(options: SetupOptions): {
         const line = maskEnvSecrets(raw, options.env);
         job.lines = [...job.lines, line].slice(-MAX_LINES);
         if (action === "signin") {
-          const prompt = parseLoginPrompt(line);
+          const prompt = harness === "grok" ? parseGrokLoginPrompt(line) : parseLoginPrompt(line);
           if (job.url === undefined && prompt.url !== undefined) job.url = prompt.url;
           if (job.code === undefined && prompt.code !== undefined) job.code = prompt.code;
         }
@@ -847,12 +853,17 @@ export function setupRoutes(options: SetupOptions): {
     const models =
       id === "antigravity"
         ? parseAntigravityModels(read.stdout).map((model) => model.id)
-        : parseModels(read.stdout);
+        : id === "grok"
+          ? parseGrokModels(read.stdout)
+          : parseModels(read.stdout);
     if (models.length === 0) {
       return {
         models: [],
         effort,
-        reason: `${id} models listed no models. Sign in a provider first.`,
+        reason:
+          id === "opencode"
+            ? `${id} models listed no models. Sign in a provider first.`
+            : `${id} models listed no models. Sign in first.`,
       };
     }
     return { models, effort };
