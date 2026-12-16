@@ -1,0 +1,2 @@
+{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":5,"output_tokens":1}}}
+{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":6,"output_tokens":1}}}

@@ -1263,6 +1263,9 @@ export function parseConfigFile(
       if (h.bin !== undefined) {
         const bin = c.string(h.bin, `harnesses.${id}.bin`);
         if (!bin.startsWith("/")) c.fail(`harnesses.${id}.bin`, "expected an absolute path");
+        if (id === "antigravity" && bin.split("/").at(-1) !== "agy") {
+          c.fail(`harnesses.${id}.bin`, "expected a path to a file named agy");
+        }
         entry.bin = bin;
       }
       if (h.model !== undefined) entry.model = c.text(h.model, `harnesses.${id}.model`);

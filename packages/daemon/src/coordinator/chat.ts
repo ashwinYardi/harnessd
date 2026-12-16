@@ -74,7 +74,12 @@ export const CHAT_UPDATE_WAIT_MS = 2 * 60 * 60_000;
  * owner's checkout; a harness added to HARNESSES later answers 409 harness_unsupported here
  * until its chat is built.
  */
-export const CHAT_HARNESSES: readonly HarnessId[] = ["claude-code", "codex", "opencode"];
+export const CHAT_HARNESSES: readonly HarnessId[] = [
+  "claude-code",
+  "codex",
+  "opencode",
+  "antigravity",
+];
 
 /** One chat turn's wall-clock budget. A session stays open across turns. */
 export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
@@ -160,6 +165,7 @@ export interface CoordinatorChatOptions {
   codexBin?: string;
   /** The configured `opencode` binary; defaults to $HARNESSD_OPENCODE_BIN, then `opencode`. */
   opencodeBin?: string;
+  antigravityBin?: string;
   /** `--permission-mode` for the live Claude Code session (D-076). */
   permissionMode?: string;
   /** Adds `--dangerously-skip-permissions` to the live session (D-076). */
@@ -1264,6 +1270,8 @@ function createThreadChat(
     if (harness === "opencode") {
       return options.opencodeBin ?? env.HARNESSD_OPENCODE_BIN ?? "opencode";
     }
+    if (harness === "antigravity")
+      return options.antigravityBin ?? env.HARNESSD_AGY_BIN?.trim() ?? "agy";
     return options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude";
   }
 

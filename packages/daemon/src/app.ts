@@ -24,6 +24,12 @@ import {
   type TaskSourceId,
 } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
+import {
+  AGY_CAPABILITIES,
+  agyHome,
+  createAntigravityAdapter,
+  createAntigravityChatSession,
+} from "./adapters/antigravity.ts";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
@@ -267,10 +273,12 @@ export async function findLoopBlocker(deps: {
 export function harnessAdapters(
   config: MergedConfig,
   permissionMode: string,
+  globalDir?: string,
 ): Partial<Record<HarnessId, HarnessAdapter>> {
   const claudeBin = config.harnesses["claude-code"]?.bin;
   const codexBin = config.harnesses.codex?.bin;
   const openCodeBin = config.harnesses.opencode?.bin;
+  const agyBin = config.harnesses.antigravity?.bin;
   return {
     "claude-code": createClaudeCodeAdapter({
       permissionMode,
@@ -278,6 +286,10 @@ export function harnessAdapters(
     }),
     codex: createCodexAdapter(codexBin ? { bin: codexBin } : {}),
     opencode: createOpenCodeAdapter(openCodeBin ? { bin: openCodeBin } : {}),
+    antigravity: createAntigravityAdapter({
+      home: agyHome(globalDir),
+      ...(agyBin ? { bin: agyBin } : {}),
+    }),
   };
 }
 
@@ -285,7 +297,12 @@ export function harnessAdapters(
  * The harness ids a hold can be on: each one `harnessAdapters` builds an adapter for
  * (MET-399). Any other id is 404 not_found.
  */
-export const HOLD_HARNESSES: readonly HarnessId[] = ["claude-code", "codex", "opencode"];
+export const HOLD_HARNESSES: readonly HarnessId[] = [
+  "claude-code",
+  "codex",
+  "opencode",
+  "antigravity",
+];
 
 function holdHarness(raw: string | undefined): HarnessId {
   if (raw === undefined || !(HOLD_HARNESSES as readonly string[]).includes(raw)) {
@@ -635,6 +652,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       sources: harnessLimitSources({
         env: deps.env,
         cwd: statusRepo,
+        globalDir: deps.globalDir,
         config: () => loadConfigForRepo({ globalDir: deps.globalDir, repoDir: statusRepo }),
         ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
         ...(deps.status.exec ? { exec: deps.status.exec } : {}),
@@ -718,14 +736,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         env: deps.env,
         ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
       });
-      const bin = "path" in found ? found.path : harnessSetupSpec(harness)?.bin;
+      const bin =
+        "path" in found
+          ? found.path
+          : harness === "antigravity"
+            ? undefined
+            : harnessSetupSpec(harness)?.bin;
       const { bin: _ignored, ...rest } = harnesses[harness] ?? {};
       harnesses[harness] = bin === undefined ? rest : { ...rest, bin };
     }
     const key = JSON.stringify(HOLD_HARNESSES.map((h) => harnesses[h]?.bin ?? null));
     let set = adapterSets.get(key);
     if (set === undefined) {
-      set = harnessAdapters({ ...config, harnesses }, deps.permissionMode);
+      set = harnessAdapters({ ...config, harnesses }, deps.permissionMode, deps.globalDir);
       adapterSets.set(key, set);
     }
     return set;
@@ -1352,6 +1375,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
     const ownerClaudeBin = runningConfig().harnesses["claude-code"]?.bin;
     const ownerCodexBin = runningConfig().harnesses.codex?.bin;
+    const ownerAgyBin = runningConfig().harnesses.antigravity?.bin;
     const ownerOpenCodeBin = runningConfig().harnesses.opencode?.bin;
     // All threads in this Project share the owner's checkout and turn admission queue.
     unit.chat = createCoordinatorChat({
@@ -1376,6 +1400,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       permissionMode: deps.permissionMode,
       ...(ownerClaudeBin === undefined ? {} : { claudeBin: ownerClaudeBin }),
       ...(ownerCodexBin === undefined ? {} : { codexBin: ownerCodexBin }),
+      ...(ownerAgyBin === undefined ? {} : { antigravityBin: ownerAgyBin }),
       ...(ownerOpenCodeBin === undefined ? {} : { opencodeBin: ownerOpenCodeBin }),
       // D-107: each harness gets its own live transport. A test that injects its own adapter
       // keeps the per-turn transport, so its fake run is the one that answers.
@@ -1383,6 +1408,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         const adapters = runningAdapters() ?? unit.setupAdapters;
         const harness = sessionOptions.harness;
         const adapter = harness === undefined ? undefined : adapters?.[harness];
+        if (harness === "antigravity") {
+          if (adapter?.capabilities !== AGY_CAPABILITIES) return undefined;
+          return createAntigravityChatSession(sessionOptions, agyHome(deps.globalDir));
+        }
         if (harness === "codex") {
           if (adapter?.capabilities?.models.kind !== "codex-app-server") return undefined;
           return createCodexChatSession(sessionOptions);

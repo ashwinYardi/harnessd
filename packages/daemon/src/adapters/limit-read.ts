@@ -5,6 +5,7 @@
 import type { HarnessId, LimitRead, MergedConfig } from "@harnessd/shared";
 import { type Exec, execFile } from "../status/detect.ts";
 import { locateHarness, STATUS_TIMEOUT_MS } from "../status/status.ts";
+import { agyEnv, agyHome, parseAntigravityQuota } from "./antigravity.ts";
 import { claudeUsage } from "./claude-code.ts";
 import { codexRateLimits } from "./codex.ts";
 
@@ -142,6 +143,7 @@ export function harnessLimitSources(options: {
   env: NodeJS.ProcessEnv;
   /** The workspace; the Codex read runs there, like the model list. */
   cwd: string;
+  globalDir?: string;
   /** The merged config, for `[harnesses.<id>] bin`. Undefined when it does not load. */
   config: () => Promise<MergedConfig | undefined>;
   isExecutable?: (path: string) => Promise<boolean>;
@@ -160,7 +162,19 @@ export function harnessLimitSources(options: {
       env: options.env,
       ...(options.isExecutable ? { isExecutable: options.isExecutable } : {}),
     });
+  const antigravity: LimitSource = async (timeoutMs) => {
+    const found = await find("antigravity");
+    if ("absent" in found) return { reason: found.absent };
+    const result = await exec(found.path, ["usage", "--json"], {
+      cwd: options.cwd,
+      env: { ...options.env, ...agyEnv(agyHome(options.globalDir)) },
+      timeoutMs,
+    });
+    if (result.code !== 0) return { reason: `agy usage exited ${result.code}` };
+    return parseAntigravityQuota(result.stdout);
+  };
   return {
+    ...(options.env.GEMINI_API_KEY ? {} : { antigravity }),
     codex: async (timeoutMs) => {
       const found = await find("codex");
       if ("absent" in found) return { reason: found.absent };

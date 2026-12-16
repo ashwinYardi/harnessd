@@ -23,6 +23,7 @@ import {
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
+import { createAntigravityAdapter } from "../adapters/antigravity.ts";
 import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
 import { loadConfig } from "../config/load.ts";
@@ -12144,4 +12145,101 @@ test("a re-plan with an L part moves the part to Needs input (D-109)", async () 
     ),
     linear.comments.map((comment) => comment.body).join("\n"),
   );
+
+test("an agy part ships its worktree changes and records usage", async () => {
+  const r = await shipRepo();
+  const bin = join(r.root, "agy");
+  const fixture = join(import.meta.dirname, "../../test/fixtures/antigravity/success.jsonl");
+  await writeFile(
+    bin,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync("built.txt", "built by the fake CLI\\n");
+process.stdout.write(fs.readFileSync(process.env.AGY_TEST_FIXTURE));
+`,
+    { mode: 0o755 },
+  );
+  const config = codexConfig();
+  const backend = config.agents.backend;
+  assert.ok(backend);
+  backend.harness = "antigravity";
+  const t = setup({
+    config,
+    worktrees: r.worktrees,
+    extra: {
+      repoDir: r.repo,
+      globalDir: r.globalDir,
+      ship: shipPart,
+      adapters: {
+        antigravity: createAntigravityAdapter({
+          bin,
+          home: join(r.globalDir, "agy-home"),
+          env: { AGY_TEST_FIXTURE: fixture },
+        }),
+      },
+    },
+  });
+  const issue = onePart(t.linear);
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  await t.loop.idle();
+  assert.equal(issue.state, "In Review", t.logs.join("\n"));
+  const pr = t.gh.createdPrs[0];
+  assert.ok(pr);
+  assert.match(remoteGit(r.remote, "show", `${pr.head}:built.txt`), /built by the fake CLI/);
+  assert.ok(issue.parentId);
+  assert.deepEqual(t.memory.state.usage?.[issue.parentId], { input: 20, output: 4, cached: 8 });
+});
+
+test("an agy quota error holds the harness and dispatches the part on Codex", async () => {
+  const r = await shipRepo();
+  const bin = join(r.root, "agy");
+  await writeFile(
+    bin,
+    '#!/usr/bin/env node\nprocess.stdout.write(require("node:fs").readFileSync(process.env.AGY_TEST_FIXTURE));\n',
+    { mode: 0o755 },
+  );
+  const config = codexConfig();
+  const backend = config.agents.backend;
+  assert.ok(backend);
+  backend.harness = "antigravity";
+  backend.fallbacks = [{ harness: "codex" }];
+  const fallback = fakeAdapter({ id: "codex" });
+  const t = setup({
+    config,
+    worktrees: r.worktrees,
+    extra: {
+      repoDir: r.repo,
+      globalDir: r.globalDir,
+      clock: manualClock().clock,
+      adapters: {
+        codex: fallback.adapter,
+        antigravity: createAntigravityAdapter({
+          bin,
+          home: join(r.globalDir, "agy-home"),
+          env: {
+            AGY_TEST_FIXTURE: join(
+              import.meta.dirname,
+              "../../test/fixtures/antigravity/usage-limit.jsonl",
+            ),
+          },
+        }),
+      },
+    },
+  });
+  const issue = onePart(t.linear);
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  await t.loop.idle();
+  assert.ok(
+    t.loop
+      .snapshot()
+      .limits.some(
+        (hold) => hold.harness === "antigravity" && hold.until === "2026-12-17T12:00:00.000Z",
+      ),
+  );
+  assert.equal(issue.state, "Ready");
+  assert.deepEqual((await t.loop.tick()).dispatched, [issue.key]);
+  assert.equal(fallback.tasks.length, 1);
+  fallback.pending[0]?.finish("ok", undefined, "Built on fallback.");
+  await t.loop.idle();
+  assert.equal(issue.state, "In Review");
 });

@@ -242,7 +242,7 @@ export interface Job {
 }
 
 /** The harnesses the Settings page shows a card for (MET-28). */
-export const SETUP_HARNESSES = ["claude-code", "codex", "opencode"] as const;
+export const SETUP_HARNESSES = ["claude-code", "codex", "opencode", "antigravity"] as const;
 
 export type SetupHarnessId = (typeof SETUP_HARNESSES)[number];
 

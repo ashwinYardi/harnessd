@@ -16,6 +16,7 @@ import {
   type Task,
   type TeamAgent,
 } from "@harnessd/shared";
+import { AGY_CAPABILITIES } from "../adapters/antigravity.ts";
 import { CLAUDE_CODE_CAPABILITIES, createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
@@ -498,6 +499,7 @@ test("GET /api/harnesses has one card per harness, from the status checks", asyn
           ["harness.codex.cli", "harness.codex.auth", "harness.codex.version"],
         ],
         ["opencode", "OpenCode", false, []],
+        ["antigravity", "Antigravity", false, []],
       ],
     );
     assert.deepEqual(body.harnesses[2]?.commands, {
@@ -527,6 +529,7 @@ test("a fallback harness is required in setup, because the status engine checks 
         ["claude-code", true],
         ["codex", true],
         ["opencode", false],
+        ["antigravity", false],
       ],
     );
   } finally {
@@ -1305,6 +1308,7 @@ test("GET /api/harnesses cards carry the adapter's capabilities (MET-305)", asyn
         ["claude-code", CLAUDE_CODE_CAPABILITIES],
         ["codex", CODEX_CAPABILITIES],
         ["opencode", OPENCODE_CAPABILITIES],
+        ["antigravity", AGY_CAPABILITIES],
       ],
     );
   } finally {
@@ -1498,7 +1502,7 @@ test("a failed Claude Code or Codex list answers the reason, an empty list and t
 test("GET /api/harnesses/<unknown id>/models is a 404 that runs nothing (MET-305)", async () => {
   const s = await serveOpencode();
   try {
-    for (const id of ["antigravity", "cursor", "grok"]) {
+    for (const id of ["cursor", "grok"]) {
       const res = await fetch(`${s.url}/api/harnesses/${id}/models`);
       assert.equal(res.status, 404, id);
     }
@@ -3526,6 +3530,80 @@ kind = "builder"
       revision: initial.revision,
     });
     assert.equal(removed.status, 200, await removed.clone().text());
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/antigravity/models uses agy's model listing", async () => {
+  const calls: string[][] = [];
+  const s = await serve({
+    env: { HARNESSD_AGY_BIN: "/opt/bin/agy" },
+    isExecutable: async (path) => path === "/opt/bin/agy",
+    exec: async (bin, args) => {
+      calls.push([bin, ...args]);
+      return {
+        code: 0,
+        stdout: "gemini-example\tGemini Example\ngemini-example\tGemini Example\n",
+        stderr: "",
+      };
+    },
+  });
+  try {
+    assert.deepEqual(await s.get("/api/harnesses/antigravity/models"), {
+      models: ["gemini-example"],
+      effort: ["none", "low", "medium", "high", "xhigh", "max"],
+    });
+    assert.deepEqual(calls, [["/opt/bin/agy", "models"]]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("Antigravity Settings shows status and gives a terminal command for typed sign-in", async () => {
+  const calls: Array<{ argv: string[]; home?: string }> = [];
+  const s = await serve({
+    env: { HARNESSD_AGY_BIN: "/opt/bin/agy" },
+    isExecutable: async (path) => path === "/opt/bin/agy",
+    checks: async () => [
+      { id: "harness.antigravity.cli", state: "ok", detail: "1.5.32", fix: "" },
+      { id: "harness.antigravity.auth", state: "fail", detail: "not signed in", fix: "" },
+    ],
+    runner: async (bin, args, onLine, env) => {
+      calls.push({ argv: [bin, ...args], ...(env?.HOME === undefined ? {} : { home: env.HOME }) });
+      onLine("Open https://example.test/device and enter code ABCD-WXYZ");
+      return 1;
+    },
+  });
+  try {
+    const install = (await (
+      await s.post("/api/harnesses/antigravity/install", {})
+    ).json()) as JobView;
+    assert.equal(install.manual, "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+    assert.deepEqual(calls, []);
+    const finished = nextFrame(
+      s.bus,
+      (frame) => frame.type === "job" && (frame.data as JobView).state === "failed",
+    );
+    const response = await s.post("/api/harnesses/antigravity/signin", {});
+    assert.equal(response.status, 200);
+    const job = (await finished).event.data as JobView;
+    assert.equal(job.url, "https://example.test/device");
+    assert.equal(job.code, "ABCD-WXYZ");
+    assert.match(job.manual ?? "", /login --no-browser$/);
+    assert.deepEqual(calls, [
+      {
+        argv: ["/opt/bin/agy", "login", "--no-browser"],
+        home: join(s.globalDir, "antigravity-home"),
+      },
+    ]);
+    const { harnesses } = (await s.get("/api/harnesses")) as {
+      harnesses: { id: string; checks: Check[] }[];
+    };
+    assert.deepEqual(
+      harnesses.find((card) => card.id === "antigravity")?.checks.map((check) => check.state),
+      ["ok", "fail"],
+    );
   } finally {
     await s.close();
   }

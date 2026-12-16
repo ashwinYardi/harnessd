@@ -368,6 +368,10 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/system/folder-dialog",
         // MET-1040: the one-turn check of a typed model id, and each Project's own.
         "POST /api/harnesses/:id/models/check",
+        "POST /api/harnesses/antigravity/install",
+        "POST /api/harnesses/antigravity/path",
+        "POST /api/harnesses/antigravity/signin",
+        "POST /api/harnesses/antigravity/update",
         "POST /api/projects/:project/harnesses/:id/models/check",
         // MET-1045: the read-only Docs routes, unscoped and scoped (D-093).
         "GET /api/docs",
