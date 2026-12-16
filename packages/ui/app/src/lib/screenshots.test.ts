@@ -34,7 +34,7 @@ test("the screenshot views are the routes table's ids, in order", () => {
   );
   assert.deepEqual(
     [...SCREENSHOT_VIEWS],
-    ["studio", "coordinator", "board", "team", "docs", "logs", "settings"],
+    ["studio", "coordinator", "board", "team", "workflow", "docs", "logs", "settings"],
   );
 });
 
@@ -92,9 +92,11 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
             ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
-            : view === "docs"
-              ? 'main [data-slot="docs-tree"] [role="treeitem"]'
-              : undefined,
+            : view === "workflow"
+              ? "main [data-stage-row] ~ [data-stage-row]"
+              : view === "docs"
+                ? 'main [data-slot="docs-tree"] [role="treeitem"]'
+                : undefined,
     );
   }
   // A shot never waits forever.
@@ -192,7 +194,10 @@ test("each view state has one capture per view, opened from one URL (MET-1067)",
     assert.ok(names.includes(`board-detail-${state}`), `board-detail-${state}`);
   }
   for (const capture of STATE_CAPTURES) {
-    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board|team|coordinator|logs|docs)$/);
+    assert.match(
+      capture.hash,
+      /^\/p\/state-[a-z-]+\/(studio|board|team|workflow|coordinator|logs|docs)$/,
+    );
     assert.ok(capture.ready.length > 0);
   }
   // A detail capture opens the state Project's one issue.

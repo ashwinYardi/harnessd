@@ -436,14 +436,15 @@ async function push(type: string, data: unknown): Promise<void> {
   });
 }
 
-test("one card per agent, in the snapshot order, with avatar, name, role, harness and model", async () => {
+test("one card per agent, grouped by role, with avatar, name, role, harness and model", async () => {
   await renderTeam();
+  // docs has the frontend role, so it joins the frontend group (MET-1081).
   expect(cards().map((c) => c.getAttribute("data-agent-name"))).toEqual([
     "coordinator",
     "backend",
     "frontend",
-    "qa",
     "docs",
+    "qa",
   ]);
   expect(document.querySelectorAll('[data-slot="agent-avatar"]').length).toBe(5);
   const backend = card("backend");
@@ -451,6 +452,152 @@ test("one card per agent, in the snapshot order, with avatar, name, role, harnes
   expect(backend?.querySelector("[data-agent-role]")?.textContent).toBe("Backend");
   expect(backend?.textContent).toContain("opencode");
   expect(backend?.textContent).toContain("opencode-go/glm-5.3-flash");
+});
+
+/** The role groups on screen, each with its card names. */
+const roleGroups = (): Array<{ role: string; heading: string; names: string[] }> =>
+  [...(container?.querySelectorAll<HTMLElement>("[data-role-group]") ?? [])].map((g) => ({
+    role: g.getAttribute("data-role-group") ?? "",
+    heading: g.querySelector('[data-slot="role-group-head"]')?.textContent ?? "",
+    names: [...g.querySelectorAll("[data-agent-card]")].map(
+      (c) => c.getAttribute("data-agent-name") ?? "",
+    ),
+  }));
+
+const role = (name: string, kind: string, preset = false) => ({
+  name,
+  kind,
+  preset,
+  skills: [],
+  instructions: "",
+  areas: [],
+  source: preset ? "preset" : "repo",
+});
+// GET /api/roles order: presets first, then custom roles by name (D-101).
+const ROLES = {
+  roles: [
+    role("coordinator", "coordinator", true),
+    role("backend", "builder", true),
+    role("frontend", "builder", true),
+    role("qa", "qa", true),
+    role("reviewer", "reviewer", true),
+    role("docs", "builder"),
+    role("smoke", "qa"),
+  ],
+  revision: "r1",
+};
+
+test("the groups follow GET /api/roles order; a role with no agent has no group (MET-1081)", async () => {
+  const agents = READS["/api/agents"];
+  const team = READS["/api/team"];
+  // The snapshot lists the custom role first; the group order still follows the roles route.
+  READS["/api/agents"] = {
+    ...AGENTS,
+    agents: [
+      { name: "scribe", role: "docs", kind: "builder", harness: "claude-code", runs: [] },
+      ...AGENTS.agents,
+    ],
+  };
+  READS["/api/team"] = {
+    agents: [
+      { name: "scribe", role: "docs", kind: "builder", harness: "claude-code", model: "" },
+      ...TEAM.agents,
+    ],
+  };
+  READS["/api/roles"] = ROLES;
+  try {
+    await renderTeam();
+    expect(roleGroups().map((g) => [g.role, g.names])).toEqual([
+      ["coordinator", ["coordinator"]],
+      ["backend", ["backend"]],
+      ["frontend", ["frontend", "docs"]],
+      ["qa", ["qa"]],
+      ["docs", ["scribe"]],
+    ]);
+    const heads = roleGroups().map((g) => g.heading);
+    // The heading names the role, its kind in words and its agent count.
+    expect(heads[4]).toContain("docs · builder");
+    expect(heads[4]).toContain("1 agent");
+    expect(heads[2]).toContain("frontend · builder");
+    expect(heads[2]).toContain("2 agents");
+    // The coordinator keeps its own group, and a kind that is its name reads once.
+    expect(heads[0]).toContain("coordinator");
+    expect(heads[0]).not.toContain("coordinator · coordinator");
+  } finally {
+    READS["/api/agents"] = agents;
+    READS["/api/team"] = team;
+    delete READS["/api/roles"];
+  }
+});
+
+test("each card shows its level in one plain word next to the role chip; none reads Senior", async () => {
+  const team = READS["/api/team"];
+  READS["/api/team"] = {
+    agents: TEAM.agents.map((a) =>
+      a.name === "docs"
+        ? { ...a, level: "junior" }
+        : a.name === "qa"
+          ? { ...a, level: "senior" }
+          : a,
+    ),
+  };
+  try {
+    await renderTeam();
+    const level = (name: string) =>
+      card(name)?.querySelector<HTMLElement>('[data-slot="team-level"]');
+    expect(level("docs")?.textContent).toBe("Junior");
+    expect(level("qa")?.textContent).toBe("Senior");
+    expect(level("backend")?.textContent).toBe("Senior");
+    // The word sits in the meta row, right after the chip, with no colour of its own.
+    const meta = card("docs")?.querySelector('[data-slot="team-meta"]');
+    expect(level("docs")?.previousElementSibling?.hasAttribute("data-agent-role")).toBe(true);
+    expect(meta?.contains(level("docs") ?? null)).toBe(true);
+    expect(level("docs")?.className).not.toMatch(/(bg|text)-(gel|warning|success|error|primary)/);
+  } finally {
+    READS["/api/team"] = team;
+  }
+});
+
+test("an agent that changes role moves to its new group only after the pin clears", async () => {
+  await renderTeam();
+  const backendCard = card("backend") as HTMLElement;
+  await act(async () => {
+    backendCard.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const moved = {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) => (a.name === "backend" ? { ...a, role: "frontend" } : a)),
+  };
+  await push("agents", moved);
+  // Held: the focused card keeps its group and its place.
+  expect(roleGroups().find((g) => g.role === "backend")?.names).toEqual(["backend"]);
+  await act(async () => {
+    card("backend")?.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  // Released: the card moves to its new group, and the empty group goes.
+  expect(roleGroups().map((g) => [g.role, g.names])).toEqual([
+    ["coordinator", ["coordinator"]],
+    ["frontend", ["backend", "frontend", "docs"]],
+    ["qa", ["qa"]],
+  ]);
+  await push("agents", AGENTS);
+});
+
+test("with no teammates, the empty state lists the roles there are to staff", async () => {
+  const agents = READS["/api/agents"];
+  READS["/api/agents"] = { ...AGENTS, agents: [] };
+  try {
+    await renderTeam();
+    const empty = document.querySelector('[data-slot="team-empty"]');
+    const listed = [...(empty?.querySelectorAll("[data-agent-role]") ?? [])].map(
+      (el) => el.textContent,
+    );
+    expect(listed).toEqual(["Coordinator", "Backend", "Frontend", "QA", "Reviewer"]);
+  } finally {
+    READS["/api/agents"] = agents;
+  }
 });
 
 test("a Project role of kind qa wears the qa gel on the card's avatar and its chip (MET-1065)", async () => {
@@ -1239,8 +1386,8 @@ test("a live roster change while a picker is open keeps the focused card in plac
     "backend",
     "scout",
     "frontend",
-    "qa",
     "docs",
+    "qa",
   ]);
   expect(
     document.querySelector('[data-slot="select-trigger"][aria-expanded="true"]'),
@@ -1253,8 +1400,8 @@ test("a live roster change while a picker is open keeps the focused card in plac
     "coordinator",
     "backend",
     "frontend",
-    "qa",
     "docs",
+    "qa",
   ]);
   expect(openItems().length).toBeGreaterThan(0);
 });

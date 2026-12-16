@@ -9,6 +9,7 @@ import {
   ScrollTextIcon,
   SettingsIcon,
   UsersIcon,
+  WorkflowIcon,
 } from "lucide-react";
 import type { RouteEntry } from "./lib/route.ts";
 import { VIEWS, type View } from "./lib/views.ts";
@@ -19,6 +20,7 @@ import { Logs } from "./views/Logs.tsx";
 import { Studio } from "./views/Studio.tsx";
 import { Settings } from "./views/settings/Settings.tsx";
 import { Team } from "./views/Team.tsx";
+import { Workflow } from "./views/Workflow.tsx";
 
 /** Each view's icon and component, keyed by its id in lib/views.ts. */
 const WIRING = {
@@ -26,6 +28,7 @@ const WIRING = {
   coordinator: { icon: BotIcon, component: Coordinator },
   board: { icon: KanbanIcon, component: Board },
   team: { icon: UsersIcon, component: Team },
+  workflow: { icon: WorkflowIcon, component: Workflow },
   docs: { icon: BookOpenIcon, component: Docs },
   logs: { icon: ScrollTextIcon, component: Logs },
   settings: { icon: SettingsIcon, component: Settings },

@@ -28,6 +28,7 @@ const PROJECT_ROUTES = [
   "roles",
   "limits/token-budget",
   "docs",
+  "workflow",
 ] as const;
 
 /** True when `path` is a Project route in its unscoped form, such as "/api/board". */
