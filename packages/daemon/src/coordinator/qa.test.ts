@@ -2147,6 +2147,49 @@ test("qaChecklist uses the part's own items plus Verify, else the parent's list"
   assert.deepEqual(qaChecklist(issue("MET-9")), ["Matches MET-9 as written"]);
 });
 
+test("qaChecklist puts Plan before Verify only when the part has a Do not touch section, and the prompt has the Plan rule only then (D-109)", () => {
+  const planned = issue("MET-51", {
+    parentId: parent.id,
+    description: `${briefed.description}\n\n**Do not touch**\n- Other parts.`,
+  });
+  assert.deepEqual(qaChecklist(parent, briefed), ["Avatars are served", "Verify"]);
+  assert.deepEqual(qaChecklist(parent, planned), ["Avatars are served", "Plan", "Verify"]);
+
+  const tests: TestRun = {
+    passed: true,
+    command: "pnpm test",
+    exitCode: 0,
+    timedOut: false,
+    output: "ok",
+  };
+  for (const app of [undefined, { kind: "web" as const, url: "http://127.0.0.1:4321" }]) {
+    const oldPrompt = buildQaPrompt({
+      agent,
+      qa,
+      parent,
+      part: briefed,
+      pr: pr(7, briefed.key),
+      files: [],
+      checklist: qaChecklist(parent, briefed),
+      tests,
+      ...(app === undefined ? {} : { app }),
+    });
+    assert.doesNotMatch(oldPrompt, /The item `Plan` checks/);
+    const plannedPrompt = buildQaPrompt({
+      agent,
+      qa,
+      parent,
+      part: planned,
+      pr: pr(7, planned.key),
+      files: [],
+      checklist: qaChecklist(parent, planned),
+      tests,
+      ...(app === undefined ? {} : { app }),
+    });
+    assert.match(plannedPrompt, /The item `Plan` checks the build plan in the part brief/);
+  }
+});
+
 test("runQaTests runs setup then tests, stopping at the first failure", async () => {
   const seen: string[] = [];
   const run: CommandRunner = async (command) => {

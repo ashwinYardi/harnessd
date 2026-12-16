@@ -31,6 +31,11 @@ export const STAGE_KINDS: Readonly<Record<WorkflowStageId, RoleKind>> = {
   merge_gate: "coordinator",
 };
 
+/** The role kinds a stage role may have: grill and plan also take an architect (D-109). */
+export function stageRoleKinds(id: WorkflowStageId): readonly RoleKind[] {
+  return id === "grill" || id === "plan" ? ["architect", "coordinator"] : [STAGE_KINDS[id]];
+}
+
 /** The stages every workflow must hold. Only review and qa are optional (D-103). */
 export const REQUIRED_STAGES: readonly WorkflowStageId[] = [
   "grill",
@@ -197,10 +202,10 @@ export function validateWorkflow(stages: unknown, roles?: RoleMap): WorkflowVali
       if (roleKind === undefined) {
         return fail(`${prefix}.role`, `No effective role is named "${raw.role}".`);
       }
-      if (roleKind !== expectedKind) {
+      if (!stageRoleKinds(id).includes(roleKind)) {
         return fail(
           `${prefix}.role`,
-          `Role "${raw.role}" has kind "${roleKind}", but stage "${id}" needs kind "${expectedKind}".`,
+          `Role "${raw.role}" has kind "${roleKind}", but stage "${id}" needs kind ${allowedText(stageRoleKinds(id))}.`,
         );
       }
     }

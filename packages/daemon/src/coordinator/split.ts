@@ -214,9 +214,15 @@ export function formatPartDescription(
     "**Files**",
     ...part.files.map((file) => `- ${file}`),
     "",
+    ...((part.signatures ?? []).length > 0
+      ? ["**Signatures**", ...(part.signatures ?? []).map((entry) => `- ${entry}`), ""]
+      : []),
     "**Steps**",
     ...part.steps.map((step, i) => `${i + 1}. ${step}`),
     "",
+    ...((part.tests ?? []).length > 0
+      ? ["**Tests first**", ...(part.tests ?? []).map((entry, i) => `${i + 1}. ${entry}`), ""]
+      : []),
     "**Verify**",
     ...part.verify.map((check) => `- \`${check.run}\` → ${check.expect}`),
     "",
@@ -228,6 +234,9 @@ export function formatPartDescription(
     "**Out of scope**",
     part.outOfScope,
     "",
+    ...((part.doNotTouch ?? []).length > 0
+      ? ["**Do not touch**", ...(part.doNotTouch ?? []).map((entry) => `- ${entry}`), ""]
+      : []),
   ];
   if (decisions.length > 0) {
     lines.push("**Decisions**");

@@ -1456,3 +1456,56 @@ test("reviewPassed: an approval, or a send-back with a newer head, passes the on
     "the fixed head goes to QA with no re-review",
   );
 });
+
+test("partPlans loads, drops malformed entries, drops a bad pending only, and old files load (D-109)", () => {
+  const old = parseLoopState(JSON.stringify({ version: 1, lastPollAt: null, inFlight: [] }));
+  assert.equal(old.partPlans, undefined);
+  const plan = {
+    role: "backend",
+    title: "API",
+    size: "S",
+    goal: "Add it.",
+    doneWhen: [1],
+    files: ["src/a.ts"],
+    signatures: [],
+    steps: ["Add it."],
+    tests: ["src/a.test.ts: it works: one case"],
+    verify: [{ run: "pnpm test", expect: "passes" }],
+    outOfScope: "UI.",
+    doNotTouch: ["Other parts."],
+  };
+  const good = {
+    parentId: "p1",
+    parentKey: "MET-1",
+    key: "MET-2",
+    index: 0,
+    plan,
+    doneWhen: ["It works."],
+    calls: [{ question: "Q?", answer: "A.", basis: "spec" }, { question: 3 }],
+    version: 1,
+    at: "2026-12-16T10:00:00.000Z",
+    replans: 0,
+    pending: { reason: "bad plan", at: "2026-12-16T10:01:00.000Z" },
+  };
+  const parsed = parseLoopState(
+    JSON.stringify({
+      version: 1,
+      lastPollAt: null,
+      inFlight: [],
+      partPlans: {
+        "part-1": { ...good, pending: { reason: "", at: "not-a-time" } },
+        "part-2": { ...good, pending: "bad" },
+        malformed: { ...good, version: 0 },
+        badcalls: { ...good, calls: "nope" },
+        badplan: { ...good, plan: { ...plan, files: [1] } },
+        badsignatures: { ...good, plan: { ...plan, signatures: "x" } },
+        badverify: { ...good, plan: { ...plan, verify: [null] } },
+        badreplans: { ...good, replans: -1 },
+      },
+    }),
+  );
+  assert.deepEqual(Object.keys(parsed.partPlans ?? {}).sort(), ["part-1", "part-2"]);
+  assert.equal(parsed.partPlans?.["part-1"]?.pending, undefined);
+  assert.equal(parsed.partPlans?.["part-1"]?.calls.length, 1);
+  assert.equal(parsed.partPlans?.["part-1"]?.key, "MET-2");
+});

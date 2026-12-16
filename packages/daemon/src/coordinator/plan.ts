@@ -192,7 +192,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
 export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   shape: "reply with strict JSON in the plan shape",
   empty_field:
-    "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
+    "fill every brief field: goal, files, signatures, steps, tests, verify, outOfScope and doNotTouch, and give the part a parent Done-when number when the parent has items",
   area_role: "set each part's role to the role that owns most of its files",
   no_agent: "add an agent for the part's role and level, or plan the part on a role that has one",
   daemon_verify:
@@ -346,6 +346,12 @@ export interface PlanPart {
   ownerGate?: OwnerGate;
   /** What this part leaves to another part or to a later ticket. */
   outOfScope: string;
+  /** Every exported function, type and constant the part adds or changes, with its full signature (D-109). */
+  signatures?: string[];
+  /** Each test to write first: file, test name and the cases (D-109). */
+  tests?: string[];
+  /** Files, functions and behaviour the builder must not change (D-109). */
+  doNotTouch?: string[];
   /** The records this part reads; the builder reads only these and its brief (D-044). */
   decisions?: PlanDecision[];
   /** Grill call numbers (1-based) or question texts that apply to this part (D-044). */
@@ -402,13 +408,16 @@ export function planReplyShape(builders: readonly Role[]): string {
     "doneWhen": [1, 2],
     "files": ["repo/relative/path.ts"],
     "repo": "a repo name from the Project repos list",
+    "signatures": ["export function name(arg: Type): Result in path/file.ts"],
     "steps": ["one action"],
+    "tests": ["path/file.test.ts: test name: the cases it covers"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
     "qa": "none" | "verify" | "repo" | "project",
     "review": "yes" | "no",
     "scopeReason": "one line that explains the review and QA choices",
     "ownerGate": { "question": "string", "trigger": "${ESCALATION_TRIGGERS.join(" | ")}", "options": ["string"], "recommendation": "string" },
     "outOfScope": "what this part leaves to another part",
+    "doNotTouch": ["a file, function or behaviour to leave unchanged"],
     "decisions": [{ "id": "D-NNN", "line": "why it applies to this part" }],
     "calls": [1, "a grill question this part follows"]
   }],
@@ -445,6 +454,9 @@ const PART_KEYS = [
   "scopeReason",
   "ownerGate",
   "outOfScope",
+  "signatures",
+  "tests",
+  "doNotTouch",
   "decisions",
   "calls",
 ] as const;
@@ -520,8 +532,15 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     if (raw.repo !== undefined && (typeof raw.repo !== "string" || raw.repo.trim() === "")) {
       return shapeError(`${path}.repo: expected a repo name from the Project repos list`);
     }
+    const signsRaw = raw.signatures;
+    const signatures =
+      signsRaw === undefined ? undefined : parseStringArray(signsRaw, `${path}.signatures`);
+    if (signatures !== undefined && "error" in signatures) return shapeError(signatures.error);
     const steps = parseStringArray(raw.steps, `${path}.steps`);
     if ("error" in steps) return shapeError(steps.error);
+    const testsRaw = raw.tests;
+    const tests = testsRaw === undefined ? undefined : parseStringArray(testsRaw, `${path}.tests`);
+    if (tests !== undefined && "error" in tests) return shapeError(tests.error);
     const verify = parseVerify(raw.verify, `${path}.verify`);
     if ("error" in verify) return shapeError(verify.error);
     const qa = parsePartQa(raw.qa, `${path}.qa`);
@@ -535,6 +554,12 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     }
     const decisions = parseDecisions(raw.decisions, `${path}.decisions`, options);
     if ("error" in decisions) return shapeError(decisions.error);
+    const doNotTouchRaw = raw.doNotTouch;
+    const doNotTouch =
+      doNotTouchRaw === undefined
+        ? undefined
+        : parseStringArray(doNotTouchRaw, `${path}.doNotTouch`);
+    if (doNotTouch !== undefined && "error" in doNotTouch) return shapeError(doNotTouch.error);
     const calls = parsePartCalls(raw.calls, `${path}.calls`);
     if ("error" in calls) return shapeError(calls.error);
     const part: PlanPart = {
@@ -552,6 +577,11 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       scopeReason: typeof raw.scopeReason === "string" ? oneLineText(raw.scopeReason) : "",
     };
     if (typeof raw.repo === "string") part.repo = raw.repo.trim();
+    if (signatures !== undefined && !("error" in signatures)) part.signatures = signatures.value;
+    if (tests !== undefined && !("error" in tests)) part.tests = tests.value;
+    if (doNotTouch !== undefined && !("error" in doNotTouch)) {
+      part.doNotTouch = doNotTouch.value;
+    }
     if (level.value !== undefined) part.level = level.value;
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
@@ -850,6 +880,37 @@ export function checkPlan(
     for (const [j, step] of part.steps.entries()) {
       if (step.trim() === "") fail("empty_field", `${path}.steps[${j}]: expected one action`);
     }
+    const docsOnly = part.files.length > 0 && areas.every((a) => a === "docs");
+    if (part.signatures === undefined) {
+      fail(
+        "empty_field",
+        `${path}.signatures: expected the functions and types the part adds or changes (an empty list only when it changes none)`,
+      );
+    } else {
+      for (const [j, signature] of part.signatures.entries()) {
+        if (signature.trim() === "") {
+          fail("empty_field", `${path}.signatures[${j}]: expected one signature`);
+        }
+      }
+    }
+    if (part.tests === undefined || (part.tests.length === 0 && !docsOnly)) {
+      fail("empty_field", `${path}.tests: expected at least one test to write first`);
+    } else {
+      for (const [j, test] of part.tests.entries()) {
+        if (test.trim() === "") {
+          fail("empty_field", `${path}.tests[${j}]: expected a test file, name and cases`);
+        }
+      }
+    }
+    if (part.doNotTouch === undefined || part.doNotTouch.length === 0) {
+      fail("empty_field", `${path}.doNotTouch: expected what the builder must not change`);
+    } else {
+      for (const [j, entry] of part.doNotTouch.entries()) {
+        if (entry.trim() === "") {
+          fail("empty_field", `${path}.doNotTouch[${j}]: expected one file, function or behaviour`);
+        }
+      }
+    }
     if (part.verify.length === 0) {
       fail("empty_field", `${path}.verify: expected at least one check`);
     }
@@ -974,6 +1035,18 @@ function doneWhenList(issue: Issue): string {
   return issue.doneWhen.map((d) => `- [${d.checked ? "x" : " "}] ${d.text}`).join("\n");
 }
 
+/** A re-plan of one part after its builder reported a wrong plan (D-109). */
+export interface ReplanInput {
+  /** Every part's current plan, in plan order. */
+  parts: readonly PlanPart[];
+  /** 0-based index of the part to fix. */
+  index: number;
+  /** The builder's reason. */
+  reason: string;
+  /** The part's issue key; it names the task. */
+  partKey: string;
+}
+
 export interface PlanPromptInput {
   issue: Issue;
   context: GrillContext;
@@ -987,6 +1060,8 @@ export interface PlanPromptInput {
   repos?: readonly ProjectRepo[];
   /** The Project's merged roles; unset means the five presets. */
   roles?: RoleMap;
+  /** A re-plan of one part after its builder reported a wrong plan (D-109). */
+  replan?: ReplanInput;
 }
 
 /** Builds the split prompt for one issue that passed the grill. */
@@ -998,6 +1073,7 @@ export function buildPlanPrompt({
   errors,
   repos,
   roles,
+  replan,
 }: PlanPromptInput): string {
   const decisions =
     context.decisions.length === 0
@@ -1060,7 +1136,7 @@ export function buildPlanPrompt({
       "- harnessd adds the QA sub-issue itself; you only choose the QA scope of each part.",
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
-      '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope".',
+      '- Each part is an exact build plan for a builder that makes no design choices (D-109): "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (every repo-relative path it changes), "signatures" (every exported function, type and constant it adds or changes, with the full signature and its file; [] only when it changes none), "steps" (ordered logic steps, one action each), "tests" (each test to write first: file, test name and cases; [] only for a docs-only part), "verify" (each exact command and what its output must show), "outOfScope" and "doNotTouch" (the files, functions and behaviour it must leave unchanged).',
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
@@ -1114,6 +1190,17 @@ export function buildPlanPrompt({
     `## Spec (docs/SPEC.md)\n${context.spec || "(missing)"}`,
     `## Decision records (docs/decisions/)\n${decisions}`,
   );
+  if (replan !== undefined) {
+    const n = replan.index + 1;
+    parts.push(
+      `## Re-plan part ${n}\n` +
+        `The builder of part ${n} (${replan.partKey}) stopped. It reports that its plan is wrong:\n` +
+        `"${replan.reason}"\n` +
+        "Every part's current plan, in plan order, as JSON:\n" +
+        `${JSON.stringify(replan.parts, null, 2)}\n` +
+        `Fix only part ${n}. Keep its role and its doneWhen numbers. Reply with the plan shape above, with exactly one part in "parts": the fixed part ${n}. "reason" says what you changed.`,
+    );
+  }
   return `${parts.join("\n\n")}\n`;
 }
 
@@ -1142,6 +1229,8 @@ export interface PlanDeps {
   agents?: Readonly<Record<string, PlanAgent>>;
   /** A build stage role that overrides the plan role (MET-1078). */
   roleOverride?: RoleName;
+  /** A re-plan of one part after its builder reported a wrong plan (D-109). */
+  replan?: ReplanInput;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -1200,6 +1289,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   });
 
   for (let attempt = 1; attempt <= 2; attempt++) {
+    const replan = deps.replan;
     const input: PlanPromptInput = {
       issue,
       context: deps.context,
@@ -1207,11 +1297,16 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       calls,
       ...(deps.repos === undefined ? {} : { repos: deps.repos }),
       ...(deps.roles === undefined ? {} : { roles: deps.roles }),
+      ...(replan === undefined ? {} : { replan }),
     };
     if (attempt > 1) input.errors = errors;
+    const taskKey = replan === undefined ? issue.key : replan.partKey;
     const task: Task = {
-      id: attempt === 1 ? `plan-${issue.key}` : `plan-${issue.key}-retry`,
-      title: `Plan ${issue.key}: ${issue.title}`,
+      id: attempt === 1 ? `plan-${taskKey}` : `plan-${taskKey}-retry`,
+      title:
+        replan === undefined
+          ? `Plan ${issue.key}: ${issue.title}`
+          : `Re-plan ${replan.partKey}: ${issue.title}`,
       prompt: buildPlanPrompt(input),
       budgetMs,
       maxTurns,
@@ -1263,14 +1358,30 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    for (const part of parsed.parts) {
+    let partsToReport = parsed.parts;
+    let partsToCheck = parsed.parts;
+    if (replan !== undefined) {
+      const only = parsed.parts[0];
+      if (parsed.parts.length !== 1 || only === undefined) {
+        const error = `parts: a re-plan reply has exactly one part, got ${parsed.parts.length}`;
+        errors = [error];
+        checks = [{ rule: "shape", text: error }];
+        continue;
+      }
+      const original = replan.parts[replan.index];
+      const fixed = { ...only, role: original?.role ?? only.role };
+      const full = replan.parts.map((planned, i) => (i === replan.index ? fixed : planned));
+      partsToReport = [fixed];
+      partsToCheck = full;
+    }
+    for (const part of replan === undefined ? parsed.parts : [partsToReport[0] as PlanPart]) {
       if (part.repo === undefined || repoTools.has(part.repo)) continue;
       const named = deps.repos?.find((entry) => entry.name === part.repo);
       if (named === undefined) continue;
       repoTools.set(part.repo, await loadRepoTools(named.path));
     }
     const problems = checkPlan(
-      parsed.parts,
+      partsToCheck,
       issue,
       repo,
       deps.protectedPaths ?? [],
@@ -1283,7 +1394,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
     );
     if (problems.length === 0) {
       return {
-        parts: parsed.parts,
+        parts: partsToReport,
         source: "model",
         reason: parsed.reason,
         ...usage(),

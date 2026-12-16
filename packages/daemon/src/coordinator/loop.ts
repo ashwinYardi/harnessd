@@ -78,6 +78,7 @@ import {
   buildResumePrompt,
   maxTurns as maxTurnsFor,
   pickAgentForPart,
+  planningAgentName,
 } from "./dispatch.ts";
 import { grillIssue } from "./grill.ts";
 import type { HoldStore, Holds } from "./holds.ts";
@@ -132,6 +133,13 @@ import {
   sharedFiles,
 } from "./parent-slots.ts";
 import {
+  formatPlanMarkdown,
+  MAX_REPLANS,
+  type PartPlanRecord,
+  partPlansAtSplit,
+  planWrongReason,
+} from "./part-plan.ts";
+import {
   type PartQa,
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
@@ -168,12 +176,14 @@ import {
 } from "./scope-labels.ts";
 import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
+  formatPartDescription,
   formatSplitComment,
   isCanceledState,
   isLiveChild,
   isWorkPart,
   noLiveQaWarning,
   PART_MARKER_PREFIX,
+  partDoneWhen,
   partIds,
   readPartLevel,
   readPartMarker,
@@ -1482,6 +1492,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     runId: string,
     agent: ResolvedAgentConfig,
     repo: string = repoDir,
+    planMarkdown?: string,
   ): Promise<Record<string, string> | undefined> {
     if (globalDir === undefined) return undefined;
     try {
@@ -1493,6 +1504,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           runId,
           agent,
           ...(options.projectDir ? { projectDir: options.projectDir } : {}),
+          ...(planMarkdown === undefined ? {} : { planMarkdown }),
         })
       ).env;
     } catch (error) {
@@ -2615,8 +2627,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (Object.keys(s.overlapHolds).length === 0) delete s.overlapHolds;
       return dropped;
     };
+    /** Deletes each part plan whose parent has no split record (D-109). */
+    const prunePlans = (): boolean => {
+      if (s.partPlans === undefined) return false;
+      let dropped = false;
+      for (const [id, record] of Object.entries(s.partPlans)) {
+        const parts = s.splits?.[record.parentId]?.parts;
+        if (parts === undefined || !parts.includes(id)) {
+          delete s.partPlans[id];
+          dropped = true;
+        }
+      }
+      if (Object.keys(s.partPlans).length === 0) delete s.partPlans;
+      return dropped;
+    };
     if (s.splits === undefined) {
-      if (pruneHolds()) await save();
+      const droppedHolds = pruneHolds();
+      const droppedPlans = prunePlans();
+      if (droppedHolds || droppedPlans) await save();
       return terminal;
     }
     let changed = false;
@@ -2642,8 +2670,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         changed = true;
       }
     }
-    if (changed) await save();
-    if (pruneHolds()) await save();
+    const droppedHolds = pruneHolds();
+    const droppedPlans = prunePlans();
+    if (changed || droppedHolds || droppedPlans) await save();
     return terminal;
   }
 
@@ -3327,10 +3356,27 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
       let evidenceBack: QaFeedback | undefined;
       let noChangesReason: string | undefined;
+      const planWrongRaw =
+        result.status === "ok" &&
+        kindOf(entry.role, config.roles) === "builder" &&
+        entry.worktree !== ""
+          ? planWrongReason(result.finalText)
+          : undefined;
+      const planWrong =
+        planWrongRaw === undefined
+          ? undefined
+          : maskEnvSecrets(planWrongRaw, {
+              ...process.env,
+              ...options.env,
+              ...runEnvs.get(entry.issueId),
+            })
+              .replace(/\s+/g, " ")
+              .slice(0, 300);
       if (
         result.status === "ok" &&
         kindOf(entry.role, config.roles) !== "qa" &&
-        entry.worktree !== ""
+        entry.worktree !== "" &&
+        planWrong === undefined
       ) {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
@@ -3458,8 +3504,62 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runRepos.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       runSources.delete(entry.issueId);
-      if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
-      if (noChangesReason !== undefined) {
+      if (entry.worktree !== "") {
+        await removeWithGuard(
+          s,
+          entry,
+          entry.worktree,
+          planWrong === undefined ? {} : { force: true, resumable: false },
+        );
+      }
+      if (planWrong !== undefined) {
+        const target = {
+          id,
+          key: entry.issueKey,
+          ...(entry.issueUrl ? { url: entry.issueUrl } : {}),
+        };
+        const record = s.partPlans?.[id];
+        if (record === undefined) {
+          await escalate(
+            target,
+            "plan wrong",
+            `Builder reports the plan is wrong: "${planWrong}". The part has no stored plan to re-plan.`,
+            `**harnessd**: the builder reports the plan is wrong: "${planWrong}". This part has no stored plan, so this needs a human (D-109).`,
+            { next: NEXT_STEP.readComment },
+          );
+          log(
+            `${entry.issueKey}: builder reports plan wrong (${planWrong}), no stored plan, Needs input`,
+          );
+        } else if ((record.replans ?? 0) >= MAX_REPLANS) {
+          delete record.pending;
+          const done = record.replans ?? 0;
+          await escalate(
+            target,
+            "plan wrong",
+            `Builder reports the plan is wrong after ${done} re-plans: "${planWrong}"`,
+            `**harnessd**: the builder reports the plan is wrong after ${done} re-plans: "${planWrong}". This needs a human (D-109).`,
+            { next: NEXT_STEP.readComment },
+          );
+          log(`${entry.issueKey}: plan wrong after ${done} re-plans, Needs input`);
+        } else {
+          const now = clock.now().toISOString();
+          record.pending = { reason: planWrong, at: now };
+          delete s.attempts[id];
+          delete s.qaFeedback[id];
+          if (s.sessions !== undefined) delete s.sessions[id];
+          if (s.scopeNotes !== undefined) delete s.scopeNotes[id];
+          clearSwitch(id);
+          const next = (record.replans ?? 0) + 1;
+          await safely(`comment on ${entry.issueKey}`, () =>
+            source.comment(
+              id,
+              `**harnessd**: the builder reports the plan is wrong: "${planWrong}". The architect re-plans this part (re-plan ${next} of 2, D-109).`,
+            ),
+          );
+          await requeueEntry();
+          log(`${entry.issueKey}: builder reports plan wrong (${planWrong}), re-plan ${next} of 2`);
+        }
+      } else if (noChangesReason !== undefined) {
         const detail = `Builder reports no changes: "${noChangesReason}"`;
         await escalate(
           { id, key: entry.issueKey, ...(entry.issueUrl ? { url: entry.issueUrl } : {}) },
@@ -3601,6 +3701,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     waiting: Set<string>,
   ): Promise<void> {
     if (pausedNow) return;
+    const pendingPlan = qa === undefined ? s.partPlans?.[issue.id] : undefined;
+    if (pendingPlan?.pending !== undefined) {
+      await replanPart(s, issue, pendingPlan, report);
+      return;
+    }
     let agentName: string;
     let partLevel: AgentLevel | undefined;
     let juniorOnSenior = false;
@@ -3819,7 +3924,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await save();
       }
       // Before the agent starts, never in the adapter (D-002). A failure fails the run.
-      const env = await prepareWorktree(worktree.path, id, agent, repo);
+      const planRecord = s.partPlans?.[issue.id];
+      const env = await prepareWorktree(
+        worktree.path,
+        id,
+        agent,
+        repo,
+        planRecord === undefined ? undefined : formatPlanMarkdown(planRecord),
+      );
       if (env !== undefined) runEnvs.set(issue.id, env);
       const task: Task = {
         id,
@@ -4611,6 +4723,170 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
   }
 
+  /** Re-plans one part after its builder reported the plan is wrong (D-109). */
+  async function replanPart(
+    s: LoopState,
+    part: LinkedIssue,
+    record: PartPlanRecord,
+    report: TickReport,
+  ): Promise<void> {
+    const pending = record.pending;
+    if (pending === undefined) return;
+    const reason = pending.reason;
+    let parent: Issue;
+    try {
+      parent = await linear.getIssue(record.parentId);
+    } catch (error) {
+      log(`${part.key}: could not read the parent for the re-plan: ${message(error)}`);
+      return;
+    }
+    const workflow = await workflowFor(record.parentId);
+    const name = planningAgentName(config, workflow.roles.plan);
+    if (name === undefined) {
+      log(`no agent has role ${workflow.roles.plan ?? "architect or coordinator"}`);
+      return;
+    }
+    const choice = chooseForRun(s, part.id, resolveAgentConfig(config, name));
+    const agent = choice.agent;
+    const harness = agent && adapters[agent.harness];
+    if (agent === undefined || harness === undefined) {
+      logNoHarness(part.key, part.id, choice.skipped);
+      return;
+    }
+    const splitPartIds = new Set(s.splits?.[record.parentId]?.parts ?? []);
+    const siblings = Object.entries(s.partPlans ?? {})
+      .filter(([id, entry]) => entry.parentId === record.parentId && splitPartIds.has(id))
+      .map(([, entry]) => entry)
+      .sort((a, b) => a.index - b.index);
+    const index = siblings.findIndex((entry) => entry.key === record.key);
+    const result = await planIssue(parent, {
+      adapter: tracked(harness),
+      agent,
+      context: await loadContext(),
+      cwd: repoDir,
+      calls: record.calls,
+      log,
+      maxTurns: maxTurnsFor("coordinator", parent.size, config.limits),
+      protectedPaths: config.merge.protected_paths,
+      repos: projectRepos,
+      project: await planProject(),
+      roles: config.roles,
+      agents: config.agents,
+      replan: {
+        parts: siblings.map((entry) => entry.plan),
+        index,
+        reason,
+        partKey: part.key,
+      },
+      ...(workflow.roles.build === undefined ? {} : { roleOverride: workflow.roles.build }),
+    });
+    recordUsage(
+      s,
+      record.parentId,
+      record.parentKey,
+      agent.name,
+      result.tokens ?? emptyTokenUsage(),
+      result.turns,
+      result.usageUnknown === true,
+    );
+    if (pausedNow) {
+      log(`${part.key}: paused, re-plan not saved`);
+      return;
+    }
+    if (result.source === "limited" || result.source === "harness") {
+      if (result.switchReason !== undefined) {
+        recordSwitch(s, part.id, agent.harness, result.switchReason);
+      }
+      log(
+        result.source === "limited"
+          ? `${part.key}: re-plan limited, retrying next tick`
+          : `${part.key}: re-plan failed, retrying next tick: ${result.error ?? "unknown"}`,
+      );
+      return;
+    }
+    if (result.source === "bad") {
+      delete record.pending;
+      const errors = result.errors ?? [result.error ?? "unknown"];
+      const checks = result.checks ?? [];
+      const detail = planRejectionDetail(checks, errors);
+      await escalate(
+        part,
+        "re-plan",
+        detail,
+        `**harnessd**: the architect could not fix the plan of ${part.key}: ${detail} (D-109).`,
+        { reason: `Re-plan rejected: ${detail}`, next: NEXT_STEP.plan },
+      );
+      report.escalated.push(part.key);
+      log(`${part.key}: re-plan rejected twice, Needs input`);
+      return;
+    }
+    const fixed = result.parts[0];
+    if (fixed === undefined) return;
+    if (fixed.size === "L") {
+      delete record.pending;
+      const why = `the plan still has L parts: ${fixed.title}`;
+      await escalate(
+        part,
+        "re-plan",
+        why,
+        `**harnessd**: the architect could not fix the plan of ${part.key}: ${why} (D-109).`,
+        { reason: `Re-plan rejected: ${why}`, next: NEXT_STEP.plan },
+      );
+      report.escalated.push(part.key);
+      log(`${part.key}: re-plan rejected: ${why}, Needs input`);
+      return;
+    }
+    const keptPlan = {
+      ...fixed,
+      role: record.plan.role,
+      level: record.plan.level ?? "senior",
+    };
+    const markerId = readPartMarker(part.description, config.roles)?.id ?? record.plan.role;
+    const body = formatPartDescription(
+      parent,
+      {
+        ...fixed,
+        role: record.plan.role,
+        level: record.plan.level ?? "senior",
+        calls: record.calls.map((_, i) => i + 1),
+      },
+      markerId,
+      record.calls,
+      projectRepos,
+    );
+    if (
+      !(await safely(`update the plan of ${part.key}`, () =>
+        linear.updateDescription(part.id, body),
+      ))
+    ) {
+      return;
+    }
+    const now = clock.now().toISOString();
+    const replans = (record.replans ?? 0) + 1;
+    record.plan = keptPlan;
+    record.doneWhen = partDoneWhen(parent, fixed);
+    record.version += 1;
+    record.at = now;
+    record.replans = replans;
+    delete record.pending;
+    const split = s.splits?.[record.parentId];
+    if (split !== undefined) {
+      split.files = [
+        ...new Set(
+          siblings.flatMap((entry) => entry.plan.files.map(repoPath).filter((file) => file !== "")),
+        ),
+      ];
+    }
+    await save();
+    await safely(`comment on ${part.key}`, () =>
+      linear.comment(
+        part.id,
+        `**harnessd**: the architect re-planned this part (plan v${record.version}, re-plan ${replans} of 2, D-109). The builder said: "${reason}"`,
+      ),
+    );
+    log(`${part.key}: re-planned by ${agent.name} (re-plan ${replans} of 2)`);
+  }
+
   // --- grill and split ----------------------------------------------------
 
   async function splitOne(
@@ -4654,12 +4930,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const workflow = await workflowFor(issue.id);
     const grillRole = workflow.roles.grill;
-    const name =
-      grillRole === undefined
-        ? agentForKind(config, "coordinator")
-        : agentForRole(config, grillRole);
+    const name = planningAgentName(config, grillRole);
     if (name === undefined) {
-      log(`no agent has role ${grillRole ?? "coordinator"}`);
+      log(`no agent has role ${grillRole ?? "architect or coordinator"}`);
       return;
     }
     const main = resolveAgentConfig(config, name);
@@ -4836,16 +5109,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           return;
         }
       }
-      // The plan re-resolves the coordinator at its start (QA case C1): the grill in
+      // The plan re-resolves the planning agent at its start (QA case C1): the grill in
       // flight kept the harness and model it started with, and a team save or a switch
-      // during the grill must reach the next coordinator run.
+      // during the grill must reach the next planning run.
       const planRole = workflow.roles.plan;
-      const planName =
-        planRole === undefined
-          ? agentForKind(config, "coordinator")
-          : agentForRole(config, planRole);
+      const planName = planningAgentName(config, planRole);
       if (planName === undefined) {
-        log(`no agent has role ${planRole ?? "coordinator"}`);
+        log(`no agent has role ${planRole ?? "architect or coordinator"}`);
         return;
       }
       const planChoice = chooseForRun(s, issue.id, resolveAgentConfig(config, planName));
@@ -5021,6 +5291,21 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         files,
         at,
       };
+      if (plan.parts.length > 0) {
+        const planRoleOverride = workflow.roles.build ?? roleLabel.role;
+        const records = partPlansAtSplit({
+          parent: issue,
+          plan: plan.parts,
+          parts: result.parts,
+          calls: grillCalls,
+          at: clock.now().toISOString(),
+          ...(planRoleOverride === undefined ? {} : { roleOverride: planRoleOverride }),
+        });
+        state.partPlans ??= {};
+        for (const [partId, record] of Object.entries(records)) {
+          if (state.partPlans[partId] === undefined) state.partPlans[partId] = record;
+        }
+      }
       if (result.parts.some((part) => part.state === "Ready" || part.state === "In Progress")) {
         recordStudioStop(issue.id, "build");
       }
@@ -5503,16 +5788,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // A grill, plan, review-decision or triage run is the coordinator's `working`
         // state (MET-315). Its task id names both.
         const work = coordinatorRunOf(task.id);
-        const agent = agentForKind(config, "coordinator");
+        const planning =
+          work !== undefined && (work.kind === "grilling" || work.kind === "planning");
+        const agent = planning ? planningAgentName(config) : agentForKind(config, "coordinator");
         const issueKey = issueKeyOf(task.id);
         const recordFailure = agent === undefined ? undefined : trackFailure(agent, issueKey);
         if (work !== undefined) {
           coordinatorWork.set(run, work);
-          if (agent !== undefined && (work.kind === "grilling" || work.kind === "planning")) {
+          if (planning && agent !== undefined) {
             studioPlans.set(work.issueKey, {
               issueKey: work.issueKey,
               agent,
-              role: "coordinator",
+              role: config.agents[agent]?.role ?? "coordinator",
               startedAt: clock.now().toISOString(),
             });
           }
@@ -6218,7 +6505,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const part = partRole(id);
         const name =
           stop === "plan"
-            ? agentForKind(config, "coordinator")
+            ? planningAgentName(config)
             : stop === "qa"
               ? agentForKind(config, "qa")
               : stop === "review"

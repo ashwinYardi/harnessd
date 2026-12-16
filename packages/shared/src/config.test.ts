@@ -4,6 +4,7 @@ import {
   CODEX_EFFORTS,
   ConfigError,
   DEFAULT_AGENTS,
+  DEFAULT_ARCHITECT,
   DEFAULT_SETTINGS,
   effortsOf,
   HARNESSES,
@@ -332,7 +333,7 @@ test("[roles.<name>] accepts kind, skills, instructions and areas (D-101)", () =
   );
   rejects(
     { roles: { docs: { kind: "writer" } } },
-    `${FILE}: roles.docs.kind: expected one of builder, reviewer, qa, advisor, coordinator, got "writer"`,
+    `${FILE}: roles.docs.kind: expected one of builder, reviewer, qa, advisor, architect, coordinator, got "writer"`,
   );
   rejects(
     { roles: { "Docs Role": { kind: "builder" } } },
@@ -886,4 +887,15 @@ test("resolveLinearStateName keeps today's name for a missing key and passes ano
   assert.equal(resolveLinearStateName({ needs_input: "Blocked" }, "Needs input"), "Blocked");
   assert.equal(resolveLinearStateName({ needs_input: "Blocked" }, "Ready"), "Ready");
   assert.equal(resolveLinearStateName({ ready: "Todo" }, "Doing"), "Doing");
+});
+
+test("[roles.architect] kind architect parses and DEFAULT_ARCHITECT is the new Project default (D-109)", () => {
+  const input = { roles: { architect: { kind: "architect", skills: ["tdd"] } } };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+  assert.deepEqual(DEFAULT_ARCHITECT, {
+    role: "architect",
+    harness: "claude-code",
+    model: "opus",
+    effort: "high",
+  });
 });

@@ -12,7 +12,7 @@ import {
 
 const presets = resolveRoles({});
 const roles: RoleMap = resolveRoles({
-  roles: { docs: { kind: "builder" }, guide: { kind: "advisor" } },
+  roles: { docs: { kind: "builder" }, guide: { kind: "advisor" }, planner: { kind: "architect" } },
 });
 
 function withStage(id: string, patch: Partial<WorkflowStage>): WorkflowStage[] {
@@ -210,4 +210,24 @@ test("changedStages names each added, removed or edited stage in fixed order", (
   const noReview = DEFAULT_WORKFLOW.filter((stage) => stage.id !== "review");
   assert.deepEqual(changedStages(DEFAULT_WORKFLOW, noReview), ["review"]);
   assert.deepEqual(changedStages(DEFAULT_WORKFLOW, DEFAULT_WORKFLOW), []);
+});
+
+test("grill and plan stages accept a role of kind architect, and other stages do not (D-109)", () => {
+  assert.deepEqual(validateWorkflow(withStage("grill", { role: "planner" }), roles), { ok: true });
+  assert.deepEqual(validateWorkflow(withStage("plan", { role: "planner" }), roles), { ok: true });
+  assert.deepEqual(validateWorkflow(withStage("grill", { role: "coordinator" }), roles), {
+    ok: true,
+  });
+  const build = validateWorkflow(withStage("build", { role: "planner" }), roles);
+  assert.equal(build.ok, false);
+  if (!build.ok) {
+    assert.equal(build.field, "stages[2].role");
+    assert.match(build.message, /needs kind "builder"/);
+  }
+  const grill = validateWorkflow(withStage("grill", { role: "backend" }), roles);
+  assert.equal(grill.ok, false);
+  if (!grill.ok) {
+    assert.equal(grill.field, "stages[0].role");
+    assert.match(grill.message, /needs kind "architect" or "coordinator"/);
+  }
 });

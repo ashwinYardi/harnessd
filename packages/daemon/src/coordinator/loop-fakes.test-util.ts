@@ -676,9 +676,12 @@ export function briefPart(role: string, size: string, title: string, doneWhen: n
     goal: `${title}.`,
     doneWhen,
     files,
+    signatures: [],
     steps: [`Do ${title}.`],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The other parts.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Code with a review and repo QA.",
   };
 }

@@ -107,6 +107,29 @@ test("projectConfigText writes the repos key and the default roster", async () =
   assert.doesNotMatch(text, /fallbacks =/);
 });
 
+test("projectConfigText adds the default architect to a new Project once (D-109)", async () => {
+  const merged = await loadConfig({ globalDir: join(tmpdir(), "harnessd-no-such-home") });
+  const text = projectConfigText(["/work/app"], merged);
+  assert.match(text, /\[roles\.architect\]\nkind = "architect"\nskills = \[/);
+  assert.match(
+    text,
+    /\[agents\.architect\]\nrole = "architect"\nharness = "claude-code"\nmodel = "opus"\neffort = "high"\nlevel = "senior"/,
+  );
+  const withAgent = structuredClone(merged);
+  withAgent.agents.architect = {
+    name: "architect",
+    role: "architect",
+    harness: "claude-code",
+    model: "sonnet",
+    level: "senior",
+    instructions: [],
+  };
+  const has = projectConfigText(["/work/app"], withAgent);
+  assert.doesNotMatch(has, /\[roles\.architect\]/);
+  assert.equal(has.match(/\[agents\.architect\]/g)?.length, 1);
+  assert.doesNotMatch(has, /model = "opus"/);
+});
+
 test("findProjectForRepo compares after realpath and returns none without a match", async () => {
   const f = await fixture({
     "home/.harnessd/projects/alpha/config.toml": `repos = ["${join("ROOT", "repos", "a")}"]\n`,
@@ -252,7 +275,10 @@ test("the roster copy keeps each agent's effective config: permissions, model re
   await createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA] });
   const withProject = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repoA });
 
-  assert.deepEqual(Object.keys(withProject.agents).sort(), Object.keys(globalOnly.agents).sort());
+  assert.deepEqual(
+    Object.keys(withProject.agents).sort(),
+    [...Object.keys(globalOnly.agents), "architect"].sort(),
+  );
   for (const name of Object.keys(globalOnly.agents)) {
     const { instructions: _a, ...before } = resolveAgentConfig(globalOnly, name);
     const { instructions: _b, ...after } = resolveAgentConfig(withProject, name);

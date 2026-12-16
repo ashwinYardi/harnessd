@@ -148,6 +148,7 @@ export function metricsRoleOf(
 ): MetricsRole | undefined {
   const kind = kindOf(role, roles);
   if (kind === "builder") return "builder";
+  if (kind === "architect") return "coordinator";
   if (kind === "qa" || kind === "reviewer" || kind === "coordinator") return kind;
   return undefined;
 }

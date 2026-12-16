@@ -123,6 +123,7 @@ export function keptAfterEnd(hold: HarnessHold, now: Date): HarnessHold | undefi
  */
 export const HARNESS_ORDER: Record<RoleKind, readonly HarnessId[]> = {
   coordinator: ["claude-code", "codex"],
+  architect: ["claude-code", "codex"],
   builder: ["opencode", "codex", "claude-code"],
   qa: ["codex", "claude-code"],
   reviewer: ["codex", "claude-code"],

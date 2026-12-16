@@ -821,3 +821,35 @@ test("a qa:none label on the parent creates no QA sub-issue", async () => {
   assert.equal(result.qa, undefined);
   assert.equal(creates.length, 2);
 });
+
+test("formatPartDescription writes Signatures, Tests first and Do not touch in place (D-109)", () => {
+  const part: PlanPart = {
+    ...(plan[0] as PlanPart),
+    signatures: ["export function avatar(id: string): string in src/api.ts"],
+    tests: ["src/api.test.ts: avatar: returns the field"],
+    doNotTouch: ["src/other.ts"],
+  };
+  const body = formatPartDescription(parent, part, "backend");
+  const order = [
+    "**Files**",
+    "**Signatures**",
+    "**Steps**",
+    "**Tests first**",
+    "**Verify**",
+    "**Out of scope**",
+    "**Do not touch**",
+  ];
+  let last = -1;
+  for (const heading of order) {
+    const at = body.indexOf(heading);
+    assert.ok(at > last, heading);
+    last = at;
+  }
+  assert.match(body, /\*\*Signatures\*\*\n- export function avatar/);
+  assert.match(body, /\*\*Tests first\*\*\n1\. src\/api\.test\.ts/);
+  assert.match(body, /\*\*Do not touch\*\*\n- src\/other\.ts/);
+  const old = formatPartDescription(parent, plan[0] as PlanPart, "backend");
+  assert.doesNotMatch(old, /\*\*Signatures\*\*/);
+  assert.doesNotMatch(old, /\*\*Tests first\*\*/);
+  assert.doesNotMatch(old, /\*\*Do not touch\*\*/);
+});

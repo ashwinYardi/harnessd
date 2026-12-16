@@ -66,9 +66,12 @@ function brief(fields: Record<string, unknown> = {}): Record<string, unknown> {
     goal: "Add the avatar field to the API.",
     doneWhen: [1],
     files: ["packages/daemon/src/api.ts"],
+    signatures: [],
     steps: ["Add the field."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The UI.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Daemon code: review and repo QA.",
     ...fields,
   };
@@ -156,9 +159,12 @@ test("parsePlanReply accepts a part with the fixed brief fields and a reason", (
         goal: "Add the avatar field to the API.",
         doneWhen: [1],
         files: ["packages/daemon/src/api.ts"],
+        signatures: [],
         steps: ["Add the field."],
+        tests: ["src/x.test.ts: it works: one case"],
         verify: [{ run: "pnpm test", expect: "passes" }],
         outOfScope: "The UI.",
+        doNotTouch: ["Other parts."],
         qa: "repo",
         review: "yes",
         scopeReason: "Daemon code: review and repo QA.",
@@ -366,9 +372,12 @@ test("checkPlan rejects an empty or blank brief field", () => {
     goal: "Add the field.",
     doneWhen: [1],
     files: ["src/a.ts"],
+    signatures: [],
     steps: ["Add the field."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The UI.",
+    doNotTouch: ["Other parts."],
     ...fields,
   });
   const cases: Array<[Partial<PlanPart>, RegExp]> = [
@@ -453,10 +462,13 @@ test("checkPlan requires repo QA for a custom builder role that owns a UI sub-ar
     size: "S",
     goal: "Update Team.",
     files: ["packages/ui/app/src/views/Team.tsx"],
+    signatures: [],
     steps: ["Update Team."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "pass" }],
     doneWhen: [],
     outOfScope: "API",
+    doNotTouch: ["Other parts."],
     scopeReason: "UI",
   };
   const errors = checkPlan(
@@ -696,9 +708,12 @@ test("a part may list backend and UI files; its role names where most work is (D
     goal: "Do the work.",
     doneWhen: [1],
     files: ["packages/daemon/src/a.ts"],
+    signatures: [],
     steps: ["Do it."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "Other parts.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Code: review and repo QA.",
     ...fields,
   });
@@ -1094,9 +1109,12 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
     goal: "Do the work.",
     doneWhen: [1],
     files: ["src/a.ts"],
+    signatures: [],
     steps: ["Do it."],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The rest.",
+    doNotTouch: ["Other parts."],
     qa: "repo",
     scopeReason: "Code that needs a QA agent.",
   };
@@ -1341,6 +1359,59 @@ test("planIssue runs the coordinator harness and returns the model plan", async 
   assert.equal(tasks[0]?.model, "opus");
   assert.equal(tasks[0]?.readOnly, true, "a coordinator run is read-only (D-059)");
   assert.deepEqual(plan.tokens, RUN_TOKENS);
+});
+
+function replanInput() {
+  const parsed = parsePlanReply(reply([brief(), brief({ title: "Second API", doneWhen: [1] })]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) throw new Error("could not parse the re-plan fixture");
+  return {
+    parts: parsed.parts,
+    replan: {
+      parts: parsed.parts,
+      index: 1,
+      reason: "the endpoint is gone",
+      partKey: "MET-9",
+    },
+  };
+}
+
+test("planIssue re-plan names the task plan-<partKey>", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(tasks[0]?.id, "plan-MET-9");
+});
+
+test("planIssue re-plan prompt has the Re-plan part section for the part index", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  const prompt = tasks[0]?.prompt ?? "";
+  assert.match(prompt, /## Re-plan part 2/);
+  assert.match(prompt, /the endpoint is gone/);
+  assert.match(prompt, /MET-9/);
+});
+
+test("planIssue re-plan retries a two-part reply with the shape error", async () => {
+  const { replan } = replanInput();
+  const { adapter, tasks } = adapterReplying(reply([brief(), brief()]), reply([brief()]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[1]?.id, "plan-MET-9-retry");
+  assert.match(tasks[1]?.prompt ?? "", /a re-plan reply has exactly one part, got 2/);
+});
+
+test("planIssue re-plan keeps the stored role of the fixed part", async () => {
+  const { replan } = replanInput();
+  const { adapter } = adapterReplying(reply([brief({ role: "frontend" })]));
+  const result = await planIssue(issue(), { ...planDeps, adapter, replan });
+  assert.equal(result.source, "model");
+  assert.equal(result.parts.length, 1);
+  assert.equal(result.parts[0]?.role, "backend");
 });
 
 test("planIssue returns the turn count, and sums it over the retry", async () => {
@@ -1738,4 +1809,75 @@ test("a plan parses an owner gate and rejects malformed gates as shape errors", 
     assert.equal(rejected.rule, "shape");
     assert.match(rejected.error, /ownerGate/);
   }
+});
+
+test("parsePlanReply keeps signatures, tests and doNotTouch, and rejects non-arrays (D-109)", () => {
+  const parsed = parsePlanReply(
+    reply([
+      brief({
+        signatures: ["export function x(): void in src/a.ts"],
+        tests: ["src/a.test.ts: x: covers one case"],
+        doNotTouch: ["src/b.ts"],
+      }),
+    ]),
+  );
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(parsed.parts[0]?.signatures, ["export function x(): void in src/a.ts"]);
+    assert.deepEqual(parsed.parts[0]?.tests, ["src/a.test.ts: x: covers one case"]);
+    assert.deepEqual(parsed.parts[0]?.doNotTouch, ["src/b.ts"]);
+  }
+  for (const [key, bad] of [
+    ["signatures", "nope"],
+    ["tests", [3]],
+    ["doNotTouch", {}],
+  ] as const) {
+    const result = parsePlanReply(reply([brief({ [key]: bad })]));
+    assert.equal(result.ok, false, key);
+    if (!result.ok) assert.match(result.error, new RegExp(`${key}`));
+  }
+});
+
+test("checkPlan needs signatures, tests (except docs-only) and doNotTouch (D-109)", () => {
+  const missing = (fields: Record<string, unknown>) => {
+    const parsed = parsePlanReply(reply([brief(fields)]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? checkPlan(parsed.parts, issue()) : [];
+  };
+  const without = (key: string) => {
+    const raw = brief();
+    delete raw[key];
+    const parsed = parsePlanReply(reply([raw]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? checkPlan(parsed.parts, issue()) : [];
+  };
+  assert.match(
+    text(without("signatures")),
+    /parts\[0\]\.signatures: expected the functions and types/,
+  );
+  assert.match(text(missing({ signatures: [" "] })), /signatures\[0\]: expected one signature/);
+  assert.match(text(without("tests")), /parts\[0\]\.tests: expected at least one test/);
+  assert.match(text(missing({ tests: [] })), /parts\[0\]\.tests: expected at least one test/);
+  assert.match(text(missing({ tests: [" "] })), /tests\[0\]: expected a test file, name and cases/);
+  assert.match(text(without("doNotTouch")), /parts\[0\]\.doNotTouch: expected what/);
+  assert.match(text(missing({ doNotTouch: [] })), /parts\[0\]\.doNotTouch: expected what/);
+  assert.match(
+    text(missing({ doNotTouch: [" "] })),
+    /doNotTouch\[0\]: expected one file, function or behaviour/,
+  );
+  assert.deepEqual(missing({ files: ["docs/LOOP.md"], tests: [] }), []);
+  assert.match(PLAN_RULE_FIXES.empty_field, /signatures, steps, tests/);
+  assert.match(PLAN_RULE_FIXES.empty_field, /doNotTouch/);
+});
+
+test("the plan prompt and reply shape name signatures, tests and doNotTouch (D-109)", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: { spec: "", decisions: [] },
+  });
+  for (const key of ["signatures", "tests", "doNotTouch"]) {
+    assert.match(prompt, new RegExp(`"${key}"`), key);
+  }
+  assert.match(prompt, /exact build plan for a builder that makes no design choices/);
+  assert.match(prompt, /Do not touch|doNotTouch/);
 });

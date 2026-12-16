@@ -164,7 +164,7 @@ max_parents = 1   # split parents in slots while runnable (D-108); the overlap g
 budget_minutes = { S = 30, M = 120 }   # L has no budget: split it (D-014)
 token_budget = { S = 3000000, M = 6000000 }   # weighted; an unknown size counts as M (D-043)
 cached_token_weight = 0.1   # a cached token counts this much of a new input token (D-043)
-# max_turns = { S = 80, M = 160 }   # optional builder turn cap per size; no default, so builders have no cap (D-070). QA (S 40, M 80), reviewer (S 30, M 60) and coordinator 50 are in code (D-045, D-047, D-094)
+# max_turns = { S = 80, M = 160 }   # optional builder turn cap per size; no default, so builders have no cap (D-070). QA (S 40, M 80), reviewer (S 30, M 60) and grill/plan 50 are in code (D-045, D-047, D-094)
 qa_max_failures = 2   # merge gate and failed review runs only (D-014, D-108); the QA stage maxRounds defaults to 4
 # max_review_rounds = 6   # deprecated and ignored: review runs one pass (D-102)
 
@@ -218,7 +218,7 @@ test_command = "pnpm test"   # a failure means changes requested, whatever the a
 # kind, start, url, health, seed, build and env are described under "Live QA".
 
 [roles.docs]                # optional: adds a role or overrides a preset by name (D-101)
-kind = "builder"            # builder | reviewer | qa | advisor | coordinator
+kind = "builder"            # builder | reviewer | qa | advisor | architect | coordinator
 skills = ["tdd", "domain-modeling"]  # optional: allowed pack skills; unset uses the backend set
 instructions = """Write in STE."""   # optional: role instructions
 areas = ["docs/**", "README.md"]     # optional: repo-relative globs; a leading ! excludes
@@ -259,8 +259,8 @@ Setting `protected_paths` replaces the whole list, so copy the defaults you want
 ## Roles (D-101)
 
 Roles are Project data on fixed **kinds**. A kind is code: `builder`, `reviewer`, `qa`,
-`advisor` and `coordinator`. A new kind is a harnessd change, not a config key. Five roles
-are presets; config adds roles or overrides a preset by name:
+`advisor`, `architect` and `coordinator`. A new kind is a harnessd change, not a config key.
+Five roles are presets; config adds roles or overrides a preset by name:
 
 | Role | Kind | Allowed pack skills | Areas |
 |---|---|---|---|
@@ -277,6 +277,12 @@ worktree, and an agent's own `skills` narrows the set further. A new role with n
 gets the `backend` preset set. `areas` are repo-relative globs, with a leading `!` excluding;
 a file under `packages/ui/` that is not markdown is the UI area. `instructions` are inserted
 between the repo `AGENTS.md` and the agent's own instructions.
+
+`architect` is the kind that grills and plans (D-109). Grill and plan use the first agent of
+kind `architect` in name order, else the coordinator agent. A grill or plan stage `role`
+still wins and may be kind `architect` or `coordinator`. The architect is not a preset role.
+It uses the coordinator harness order, turn cap and metrics. The coordinator keeps the
+review decision, triage, babysit, the merge gate and the chat.
 
 A role's `areas` also pick each part's builder role (D-101). For one file, the owning builder
 role is the role whose matching positive area glob is most specific: specificity is the length
@@ -297,10 +303,9 @@ as global agents do (D-091). The effective role set is the valid list for `[agen
 
 The loop, adapters and prompts ask the role's **kind**, not its name: turn caps,
 reviewer/QA behavior, the advisor read-only mode, the plan's accepted builder roles, QA's
-UI area, and skill withholding all follow the role record. Coordinator grill and plan use
-one coordinator agent, preferring the agent named `coordinator`. Review and QA each pick
-the first agent of the matching kind in name order, with the agent named after the role
-first. Busy state does not matter: one agent may run any number of runs at once (D-108).
+UI area, and skill withholding all follow the role record. Grill and plan use one planning
+agent: the first architect, else the coordinator (D-109). Review and QA each pick the first
+agent of the matching kind in name order, with the agent named after the role first. Busy state does not matter: one agent may run any number of runs at once (D-108).
 A Project can use any role name of the right kind. `harnessd ctl role` and
 `GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
 
@@ -397,7 +402,7 @@ The weighted sum is `input + output + round(cached × limits.cached_token_weight
 ### Turn caps and tool output (D-045)
 `limits.max_turns` is the model turns one **builder** part run may take, keyed by size like `budget_minutes`, for example `S = 80`, `M = 160`. It has **no default**: a builder run has no turn cap unless the config sets a value for its size (D-070). A value is a positive integer per size, and an unknown size counts as M. It is optional and merges per layer like the other `limits` keys. Zero, a negative number, a non-integer or a size key other than S or M is a config error. The loop reads the part's size before it starts the run.
 
-The other kinds have caps in code, not in config: **QA S 40 and M 80** for the parent's size, **reviewer S 30 and M 60** for the part's size, and **coordinator grill and plan 50**. QA judges one PR against a checklist, and grill and plan write one reply. A QA cap of 40 for every size stopped the QA of a 17-file M PR twice with no verdict (D-047).
+The other kinds have caps in code, not in config: **QA S 40 and M 80** for the parent's size, **reviewer S 30 and M 60** for the part's size, and **grill and plan 50** (D-109). QA judges one PR against a checklist, and grill and plan write one reply. A QA cap of 40 for every size stopped the QA of a 17-file M PR twice with no verdict (D-047).
 
 A turn-capped review retries once at double the cap (S 60, M 120), and a second capped run goes to Needs input (D-094).
 
@@ -612,7 +617,9 @@ save. The check never runs from doctor, start or `GET /api/status` (D-023).
 a harness card reads it again with the cache skipped (`fresh`). A new CLI version or sign-in
 shows up then, with no restart.
 
-Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `level`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role` to a name in the merged roles (the presets plus `[roles.*]`). MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
+Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator.
+
+A new Project gets `[roles.architect]` with kind `architect` and the coordinator's skills, and `[agents.architect]` on `claude-code` with `model = "opus"` and `effort = "high"` (D-109). An existing config gets no architect, and its grill and plan stay on the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `level`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role` to a name in the merged roles (the presets plus `[roles.*]`). MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
 At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the repo config when the repo already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.
 

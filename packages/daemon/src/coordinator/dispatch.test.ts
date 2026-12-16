@@ -13,7 +13,9 @@ import {
   buildResumePrompt,
   DOCS_RULE,
   maxTurns,
+  partBrief,
   pickAgentForPart,
+  planningAgentName,
 } from "./dispatch.ts";
 import type { QaFeedback } from "./state.ts";
 
@@ -633,5 +635,82 @@ test("every builder prompt asks for a self-review and a Self-review section (D-0
   for (const prompt of prompts) {
     assert.match(prompt, step);
     assert.match(prompt, section);
+  }
+});
+
+test("planningAgentName picks the architect, else the coordinator, and a stage role wins (D-109)", () => {
+  const config = mergeLayers([]);
+  assert.equal(planningAgentName(config), "coordinator");
+  const layer: ConfigLayer = {
+    scope: "repo",
+    dir: "/repo/.harnessd",
+    settings: {},
+    agents: {},
+    rules: [],
+    skills: [],
+    mcp: {},
+    skillSettings: {},
+    roles: { planner: { kind: "architect" }, lead: { kind: "coordinator" } },
+  };
+  const withArchitect = mergeLayers([layer]);
+  withArchitect.agents = {
+    ...withArchitect.agents,
+    architect: {
+      name: "architect",
+      role: "planner",
+      harness: "claude-code",
+      level: "senior",
+      instructions: [],
+    },
+    lead: {
+      name: "lead",
+      role: "lead",
+      harness: "claude-code",
+      level: "senior",
+      instructions: [],
+    },
+  };
+  assert.equal(planningAgentName(withArchitect), "architect");
+  assert.equal(planningAgentName(withArchitect, "coordinator"), "coordinator");
+  assert.equal(maxTurns("architect", "M", limits), 50);
+});
+
+test("the builder prompt carries the D-109 plan rules only for a brief body", () => {
+  const briefPrompt = buildPartPrompt({ agent, issue: briefIssue, branch: "b" });
+  assert.match(briefPrompt, /## Build plan rules \(D-109\)/);
+  const oldPrompt = buildPartPrompt({ agent, issue, branch: "b" });
+  assert.doesNotMatch(oldPrompt, /## Build plan rules/);
+});
+
+test("partBrief keeps the nine sections in order and skips empty ones", () => {
+  const body = [
+    "**Goal**\nDo it.",
+    "**Done when**\n- [ ] It works",
+    "**Files**\n- a.ts",
+    "**Signatures**\n- export function a(): void",
+    "**Steps**\n1. Do it.",
+    "**Tests first**\n1. a.test.ts: it works",
+    "**Verify**\n- `pnpm test` → passes",
+    "**Out of scope**\nOther parts.",
+    "**Do not touch**\n- b.ts",
+  ].join("\n\n");
+  const brief = partBrief(body);
+  assert.ok(brief);
+  const order = [
+    "**Goal**",
+    "**Done when**",
+    "**Files**",
+    "**Signatures**",
+    "**Steps**",
+    "**Tests first**",
+    "**Verify**",
+    "**Out of scope**",
+    "**Do not touch**",
+  ];
+  let last = -1;
+  for (const heading of order) {
+    const at = brief.indexOf(heading);
+    assert.ok(at > last, `${heading} at ${at}`);
+    last = at;
   }
 });

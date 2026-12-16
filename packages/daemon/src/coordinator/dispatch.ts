@@ -59,6 +59,16 @@ export function agentForKind(config: MergedConfig, kind: RoleKind): string | und
   return Object.keys(config.agents).sort().find(matches);
 }
 
+/**
+ * The agent that runs grill and plan (D-109): the stage role's agent when the stage names a
+ * role, else the first architect agent, else the coordinator agent.
+ */
+export function planningAgentName(config: MergedConfig, stageRole?: RoleName): string | undefined {
+  return stageRole !== undefined
+    ? agentForRole(config, stageRole)
+    : (agentForKind(config, "architect") ?? agentForKind(config, "coordinator"));
+}
+
 /** True when an agent on the role may run a part at this level. A senior part never takes a junior agent. */
 export function agentCanRunPart(
   config: MergedConfig,
@@ -119,7 +129,7 @@ export const COORDINATOR_MAX_TURNS = 50;
  * Grill and plan use one fixed cap.
  */
 export function maxTurns(
-  role: "qa" | "reviewer" | "coordinator",
+  role: "qa" | "reviewer" | "coordinator" | "architect",
   size: Size | undefined,
   limits: LimitsConfig,
   roles?: RoleMap,
@@ -141,7 +151,7 @@ export function maxTurns(
     : kindOf(role, roles);
   if (kind === "qa") return size === "S" ? QA_MAX_TURNS.S : QA_MAX_TURNS.M;
   if (kind === "reviewer") return size === "S" ? REVIEWER_MAX_TURNS.S : REVIEWER_MAX_TURNS.M;
-  if (kind === "coordinator") return COORDINATOR_MAX_TURNS;
+  if (kind === "architect" || kind === "coordinator") return COORDINATOR_MAX_TURNS;
   // L never runs; an unknown or L size counts as M, as for the budgets.
   return size === "S" ? limits.max_turns.S : limits.max_turns.M;
 }
@@ -174,7 +184,17 @@ export function agentPromptHeader(
 }
 
 /** The brief sections of a part body, in the order MET-162 fixes. */
-const BRIEF_SECTIONS = ["Goal", "Done when", "Files", "Steps", "Verify", "Out of scope"] as const;
+const BRIEF_SECTIONS = [
+  "Goal",
+  "Done when",
+  "Files",
+  "Signatures",
+  "Steps",
+  "Tests first",
+  "Verify",
+  "Out of scope",
+  "Do not touch",
+] as const;
 
 /**
  * The brief of a part body: the sections MET-162 fixes, in order. Undefined for a body
@@ -222,6 +242,18 @@ function evidenceRule(items: readonly string[]): string {
     numberedItems(items)
   );
 }
+
+/** The D-109 plan rules, one bullet each, for the builder prompt and plan.md. */
+export const BUILDER_PLAN_RULE_LINES: readonly string[] = [
+  "- Follow the plan exactly. Change only the files in Files. Add each entry of Signatures as written.",
+  "- Write each test in Tests first before its code, and run it to see it fail.",
+  "- Do not redesign. Do not add a file, a feature or a refactor that the plan does not name.",
+  "- Do not change anything in Do not touch.",
+  "- When the plan is wrong or unclear, stop. Do not guess. Start your final report with `plan wrong: <what is wrong, and what the plan must say>`, and omit the Evidence section. harnessd discards this worktree and asks the architect for a new plan.",
+];
+export const BUILDER_PLAN_RULES =
+  "## Build plan rules (D-109)\nThe brief above is your build plan. The same plan is in `.harnessd/plan.md` when that file exists.\n" +
+  BUILDER_PLAN_RULE_LINES.join("\n");
 
 /** The shared docs rule every builder prompt carries (MET-303). */
 export const DOCS_RULE =
@@ -319,6 +351,7 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
       : withoutSections(issue.description, BRIEF_SECTIONS);
   const parts = brief === undefined ? [] : [brief];
   parts.push(...agentPromptHeader(agent, issue, body));
+  if (brief !== undefined) parts.push(BUILDER_PLAN_RULES);
   if (review) {
     const where = [
       review.prUrl ? `PR: ${review.prUrl}` : "",

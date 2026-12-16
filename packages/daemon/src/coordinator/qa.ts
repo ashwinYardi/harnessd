@@ -952,9 +952,16 @@ export function qaNeedsAgent(part: LinkedIssue, scope: PartQa | undefined): bool
  * What QA checks for one part (MET-162): the part's own "Done when" items, plus one last
  * item "Verify". A body without those sections falls back to the parent's checklist.
  */
+export const PLAN_ITEM = "Plan";
+
+/** True when the part body carries a Do not touch section (D-109). */
+export function partHasPlan(part: LinkedIssue): boolean {
+  return extractSection(part.description, "Do not touch") !== "";
+}
+
 export function qaChecklist(parent: Issue, part?: LinkedIssue): string[] {
   if (part !== undefined && partHasItems(part)) {
-    return [...partItems(part), "Verify"];
+    return [...partItems(part), ...(partHasPlan(part) ? [PLAN_ITEM] : []), "Verify"];
   }
   return parentChecklist(parent);
 }
@@ -1145,6 +1152,11 @@ export function buildQaPrompt(input: QaPromptInput): string {
             "- Judge each item only from the test results: an item passes when a test that ran proves it. The CI result and the diff are context, not evidence.",
             "- An item is about behaviour: name the test or command output that proves it.",
             "- This worktree is a detached checkout of the PR head. Do not edit files, commit, push, comment or review: harnessd posts the review from your verdict.",
+            ...(checklist.includes(PLAN_ITEM)
+              ? [
+                  "- The item `Plan` checks the build plan in the part brief (D-109). It passes only when the change edits only the Files (or a file with a `Scope:` line), adds each Signature as written, has each Tests-first test, and leaves each Do-not-touch entry unchanged. Quote the plan entry for each point in its evidence.",
+                ]
+              : []),
             "- The last item, `Verify`, passes only when each Verify command ran and its result is quoted.",
             "- `testsPassed` is false when any test or check you ran fails.",
           ]
@@ -1155,6 +1167,11 @@ export function buildQaPrompt(input: QaPromptInput): string {
             "- Such an item fails only when no test proves it, and then the case's `actual` says which test is missing. A case never asks for a secret, an account or a different sandbox.",
             "- The diff shows what changed and where to look. It is not evidence: each item's evidence is the command you ran, the response you got, or the screenshot path. An item passes only with that evidence.",
             "- This worktree is a detached checkout of the PR head. Do not edit files, commit, push, comment or review: harnessd posts the review from your verdict.",
+            ...(checklist.includes(PLAN_ITEM)
+              ? [
+                  "- The item `Plan` checks the build plan in the part brief (D-109). It passes only when the change edits only the Files (or a file with a `Scope:` line), adds each Signature as written, has each Tests-first test, and leaves each Do-not-touch entry unchanged. Quote the plan entry for each point in its evidence.",
+                ]
+              : []),
             "- The last item, `Verify`, passes only when each Verify command ran and its result is quoted.",
             "- `testsPassed` is false when any test or check you ran fails.",
           ]),

@@ -93,6 +93,7 @@ import {
   recordNeedsInput,
   upperFirst,
 } from "./needs-input.ts";
+import type { PlanPart } from "./plan.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -11340,7 +11341,7 @@ test("a no-review workflow takes a parent from build to QA to the merge gate", a
     "no review run starts",
   );
   const qaRun = await waitForPending(t.adapter, (id) => id.includes("-qa-"));
-  qaRun.finish("ok", undefined, verdict(true, true, true));
+  qaRun.finish("ok", undefined, verdict(true, true, true, true));
   await t.loop.idle();
 
   const mergeTick = await t.loop.tick();
@@ -11386,7 +11387,7 @@ test("a parent in progress finishes on its pinned version after an edit; the nex
     "First still runs version 2, with no review",
   );
   const firstQaRun = await waitForPending(t.adapter, (id) => id.includes("-qa-"));
-  firstQaRun.finish("ok", undefined, verdict(true, true, true));
+  firstQaRun.finish("ok", undefined, verdict(true, true, true, true));
   await t.loop.idle();
   await t.loop.tick();
   assert.equal(first.state, "Done");
@@ -11660,4 +11661,400 @@ test("a merge gate with pass human waits for the owner instead of merging", asyn
     "the PR carries the needs-human label",
   );
   await t.loop.pause();
+});
+
+function architectConfig() {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+      roles: { architect: { kind: "architect" } },
+    },
+  ]);
+  config.agents.architect = {
+    name: "architect",
+    role: "architect",
+    harness: "claude-code",
+    model: "opus",
+    effort: "high",
+    level: "senior",
+    instructions: [],
+  };
+  return config;
+}
+
+function storedPlan(over: Partial<PlanPart> = {}): PlanPart {
+  return {
+    role: "backend",
+    title: "API",
+    size: "S",
+    goal: "Add the API.",
+    doneWhen: [1, 2],
+    files: ["src/backend.ts"],
+    signatures: [],
+    steps: ["Add the API."],
+    tests: ["src/backend.test.ts: it works: one case"],
+    verify: [{ run: "pnpm test", expect: "passes" }],
+    outOfScope: "Other parts.",
+    doNotTouch: ["Other parts."],
+    scopeReason: "Code with review and QA.",
+    ...over,
+  };
+}
+
+test("grill and plan run on the architect when the config has one (D-109)", async () => {
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const t = setup({ adapter, config: architectConfig() });
+  const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator"] });
+  parent.description = BODY("S");
+
+  await t.loop.tick();
+
+  const planning = t.adapter.tasks.filter((task) => /^(grill|plan)-/.test(task.id));
+  assert.ok(
+    planning.some((task) => task.id.startsWith("grill-")),
+    t.logs.join("\n"),
+  );
+  assert.ok(
+    planning.some((task) => task.id.startsWith("plan-")),
+    t.logs.join("\n"),
+  );
+  for (const task of planning) {
+    assert.equal(task.model, "opus", task.id);
+    assert.equal(task.effort, "high", task.id);
+  }
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("a split stores one part plan with version 1 for each part (D-109)", async () => {
+  const adapter = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API"], ["frontend", "S", "UI"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator"] });
+  parent.description = BODY("M");
+
+  await t.loop.tick();
+
+  const parts = t.linear.children(parent).filter((child) => roleOf(child) !== "qa");
+  assert.equal(parts.length, 2);
+  const records = t.memory.state.partPlans ?? {};
+  assert.deepEqual(Object.keys(records).sort(), parts.map((part) => part.id).sort());
+  for (const [i, part] of parts.entries()) {
+    const record = records[part.id];
+    assert.ok(record);
+    assert.equal(record.parentId, parent.id);
+    assert.equal(record.parentKey, parent.key);
+    assert.equal(record.key, part.key);
+    assert.equal(record.index, i);
+    assert.equal(record.version, 1);
+    assert.equal(record.plan.role, i === 0 ? "backend" : "frontend");
+  }
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("a builder plan-wrong report re-plans the part on the next tick (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const adapter = fakeAdapter({ plans: { [part.key]: plan(["backend", "S", "Updated API"]) } });
+  const t = setup({ linear, adapter });
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      files: ["src/backend.ts"],
+      at: "2026-12-16T10:00:00.000Z",
+    },
+  };
+  t.memory.state.partPlans = {
+    [part.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: part.key,
+      index: 0,
+      plan: storedPlan(),
+      doneWhen: ["Works", "Has tests"],
+      calls: [],
+      version: 1,
+      at: "2026-12-16T10:00:00.000Z",
+      replans: 0,
+    },
+  };
+
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish("ok", undefined, "plan wrong: the API does not exist");
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(t.gh.createdPrs.length, 0, "nothing ships");
+  assert.equal(t.memory.state.attempts[part.id], undefined, "no attempt counted");
+  assert.ok(t.wt.removed.length >= 1, "the worktree is removed");
+  const pendingRecord = t.memory.state.partPlans?.[part.id];
+  assert.equal(pendingRecord?.pending?.reason, "the API does not exist");
+  assert.equal(pendingRecord?.version, 1);
+  assert.ok(
+    linear.comments.some(
+      (comment) => comment.key === part.key && /re-plan 1 of 2/.test(comment.body),
+    ),
+    linear.comments.map((comment) => comment.body).join("\n"),
+  );
+
+  await t.loop.tick();
+
+  assert.ok(
+    t.adapter.tasks.some((task) => task.id === `plan-${part.key}`),
+    "the next tick runs the re-plan",
+  );
+  const replanned = t.memory.state.partPlans?.[part.id];
+  assert.equal(replanned?.pending, undefined);
+  assert.equal(replanned?.version, 2);
+  assert.equal(replanned?.replans, 1);
+  assert.ok(linear.descriptions.some((entry) => entry.key === part.key));
+  assert.match(part.description, /Updated API/);
+});
+
+test("a plan-wrong report after two re-plans moves the part to Needs input (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const adapter = fakeAdapter();
+  const t = setup({ linear, adapter });
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      files: ["src/backend.ts"],
+      at: "2026-12-16T10:00:00.000Z",
+    },
+  };
+  t.memory.state.partPlans = {
+    [part.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: part.key,
+      index: 0,
+      plan: storedPlan(),
+      doneWhen: ["Works", "Has tests"],
+      calls: [],
+      version: 3,
+      at: "2026-12-16T10:00:00.000Z",
+      replans: 2,
+    },
+  };
+
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish("ok", undefined, "plan wrong: still wrong");
+  await t.loop.idle();
+
+  assert.equal(part.state, "Needs input");
+  assert.ok(
+    linear.comments.some(
+      (comment) => comment.key === part.key && /after 2 re-plans/.test(comment.body),
+    ),
+  );
+  assert.ok(t.logs.some((line) => line.includes(`${part.key}: plan wrong after 2 re-plans`)));
+  assert.equal(
+    t.adapter.tasks.some((task) => task.id === `plan-${part.key}`),
+    false,
+  );
+});
+
+test("a plan-wrong report on a part with no stored plan moves it to Needs input (D-109)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const t = setup({ linear });
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish("ok", undefined, "plan wrong: the API does not exist");
+  await t.loop.idle();
+  assert.equal(part.state, "Needs input");
+  assert.ok(
+    linear.comments.some(
+      (comment) => comment.key === part.key && /has no stored plan/.test(comment.body),
+    ),
+  );
+  assert.ok(t.logs.some((line) => line.includes("no stored plan, Needs input")));
+});
+
+test("a re-plan sees only the current split's parts and stale part plans are pruned (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const kept = linear.add({
+    title: "Kept API",
+    state: "Backlog",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const target = linear.add({
+    title: "Target API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const adapter = fakeAdapter({ plans: { [target.key]: plan(["backend", "S", "Fixed API"]) } });
+  const t = setup({ linear, adapter });
+  const at = "2026-12-16T10:00:00.000Z";
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [kept.id, target.id],
+      files: ["src/backend.ts"],
+      at,
+    },
+  };
+  t.memory.state.partPlans = {
+    "old-part-id": {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: "MET-090",
+      index: 0,
+      plan: storedPlan({ title: "Old API" }),
+      doneWhen: ["Works"],
+      calls: [],
+      version: 1,
+      at,
+    },
+    [kept.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: kept.key,
+      index: 0,
+      plan: storedPlan({ title: "Kept API", doneWhen: [1] }),
+      doneWhen: ["Works"],
+      calls: [],
+      version: 1,
+      at,
+    },
+    [target.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: target.key,
+      index: 1,
+      plan: storedPlan({ title: "Target API", doneWhen: [2] }),
+      doneWhen: ["Has tests"],
+      calls: [],
+      version: 1,
+      at,
+      pending: { reason: "the endpoint moved", at },
+    },
+  };
+
+  await t.loop.tick();
+
+  const task = t.adapter.tasks.find((entry) => entry.id === `plan-${target.key}`);
+  assert.ok(task, "the next tick runs the re-plan");
+  assert.match(task.prompt, /## Re-plan part 2/);
+  assert.doesNotMatch(task.prompt, /Old API/);
+  assert.equal(t.memory.state.partPlans?.["old-part-id"], undefined, "the stale record is pruned");
+  assert.equal(t.memory.state.partPlans?.[target.id]?.pending, undefined);
+  assert.equal(t.memory.state.partPlans?.[target.id]?.version, 2);
+});
+
+test("a plan-wrong report clears old QA feedback before the re-plan (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const t = setup({ linear });
+  const at = "2026-12-16T10:00:00.000Z";
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      files: ["src/backend.ts"],
+      at,
+    },
+  };
+  t.memory.state.partPlans = {
+    [part.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: part.key,
+      index: 0,
+      plan: storedPlan(),
+      doneWhen: ["Works", "Has tests"],
+      calls: [],
+      version: 1,
+      at,
+    },
+  };
+  t.memory.state.qaFeedback[part.id] = {
+    failing: ["Old QA finding"],
+    cases: [],
+  };
+
+  await t.loop.tick();
+  const run = await nextRun(t.adapter);
+  run.finish("ok", undefined, "plan wrong: the API does not exist");
+  await t.loop.idle();
+
+  assert.equal(t.memory.state.qaFeedback[part.id], undefined);
+  assert.equal(t.memory.state.partPlans?.[part.id]?.pending?.reason, "the API does not exist");
+});
+
+test("a re-plan with an L part moves the part to Needs input (D-109)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const adapter = fakeAdapter({ plans: { [part.key]: plan(["backend", "L", "Too big"]) } });
+  const t = setup({ linear, adapter });
+  const at = "2026-12-16T10:00:00.000Z";
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      files: ["src/backend.ts"],
+      at,
+    },
+  };
+  t.memory.state.partPlans = {
+    [part.id]: {
+      parentId: parent.id,
+      parentKey: parent.key,
+      key: part.key,
+      index: 0,
+      plan: storedPlan(),
+      doneWhen: ["Works", "Has tests"],
+      calls: [],
+      version: 1,
+      at,
+      pending: { reason: "the plan is too big", at },
+    },
+  };
+
+  await t.loop.tick();
+
+  assert.equal(part.state, "Needs input");
+  assert.equal(t.memory.state.partPlans?.[part.id]?.pending, undefined);
+  assert.ok(
+    linear.comments.some(
+      (comment) => comment.key === part.key && /L parts: Too big/.test(comment.body),
+    ),
+    linear.comments.map((comment) => comment.body).join("\n"),
+  );
 });

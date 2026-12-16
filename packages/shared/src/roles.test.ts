@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   BACKEND_ROLE_AREAS,
   FRONTEND_ROLE_AREAS,
+  isRoleKind,
   kindOf,
   listRoleNames,
   matchesRoleArea,
@@ -10,6 +11,7 @@ import {
   owningRoleForPart,
   PACK_SKILL_NAMES,
   PRESET_ROLE_NAMES,
+  ROLE_KIND_ORDER,
   resolveRoles,
   roleAllowedSkills,
   roleHasUiArea,
@@ -251,4 +253,12 @@ test("the five presets keep today's roles for UI and non-UI files (D-071, D-101)
     "frontend",
   );
   assert.equal(owningRoleForPart(["packages/ui/README.md", "docs/LOOP.md"], roles), "backend");
+});
+
+test("architect is a role kind with the coordinator look (D-109)", () => {
+  assert.equal(isRoleKind("architect"), true);
+  assert.equal(ROLE_KIND_ORDER[1], "architect");
+  assert.equal(rolePresetLook("architect", "architect"), "coordinator");
+  assert.equal(rolePresetLook("planner", "architect"), "coordinator");
+  assert.equal(PRESET_ROLE_NAMES.length, 5);
 });

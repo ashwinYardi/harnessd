@@ -116,7 +116,9 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
     const ticket = metrics.tickets[parent.id];
     const split = state.splits?.[parent.id];
     const planRun = runs.find(
-      (run) => kindOf(run.role, roles) === "coordinator" && run.issueKey === parent.key,
+      (run) =>
+        (kindOf(run.role, roles) === "coordinator" || kindOf(run.role, roles) === "architect") &&
+        run.issueKey === parent.key,
     );
     const admittedAt = split?.at ?? ticket?.pickedAt ?? planRun?.startedAt;
     if (admittedAt === undefined) continue;

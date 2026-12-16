@@ -199,9 +199,12 @@ function part(
     doneWhen: Array.isArray(doneWhen) ? doneWhen : [doneWhen],
     files: ["change.txt"],
     repo,
+    signatures: [],
     steps: [`Make the ${title} change.`],
+    tests: ["src/x.test.ts: it works: one case"],
     verify: [{ run: "true", expect: "exits 0" }],
     outOfScope: "The other repo.",
+    doNotTouch: ["Other parts."],
     scopeReason: "Code with a review and repo QA.",
     ...extra,
   };

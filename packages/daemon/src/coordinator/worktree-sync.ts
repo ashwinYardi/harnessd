@@ -25,6 +25,7 @@ import { globalStateDir } from "../control/files.ts";
 import { RUN_DIR, SKILL_ROOTS, SYNC_OUTPUT_PATHS } from "../sync/generate.ts";
 import { assertWorkspaceLayer, type SyncOptions, syncRepo } from "../sync/sync.ts";
 import { excludesEnv } from "../worktrees/excludes.ts";
+import { PLAN_FILE } from "./part-plan.ts";
 
 const run = promisify(execFile);
 
@@ -51,6 +52,8 @@ export interface WorktreeSyncInput {
   roles?: RoleMap;
   /** The daemon's environment. Default process.env. */
   env?: NodeJS.ProcessEnv;
+  /** The part's build plan; sync writes it to `.harnessd/plan.md` (D-109). */
+  planMarkdown?: string;
 }
 
 export interface WorktreeSyncResult {
@@ -251,6 +254,18 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   );
   await unhideTracked(input.worktree, [...(plan.held ?? []), ...withheldFolders], env);
   const { changed, paths } = await syncRepo(options);
+  let planWritten = false;
+  if (input.planMarkdown !== undefined) {
+    const trackedPlan = (await git(input.worktree, ["ls-files", "-z", "--", PLAN_FILE], env))
+      .split("\0")
+      .filter(Boolean);
+    if (trackedPlan.length === 0) {
+      await mkdir(join(input.worktree, dirname(PLAN_FILE)), { recursive: true });
+      await writeFile(join(input.worktree, PLAN_FILE), input.planMarkdown);
+      changed.push(PLAN_FILE);
+      planWritten = true;
+    }
+  }
   const removed: string[] = [];
   for (const name of withheld) {
     for (const root of SKILL_ROOTS) {
@@ -259,6 +274,7 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
     }
   }
   const untracked = paths.filter((p) => !tracked.has(p));
+  if (planWritten) untracked.push(PLAN_FILE);
 
   const excludesFile = excludesFileFor(input.globalDir, input.runId, projectDir);
   await mkdir(dirname(excludesFile), { recursive: true });
