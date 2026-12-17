@@ -253,6 +253,16 @@ test("a phone state shot waits for the pane in its sheet, not in the aside (MET-
   assert.equal(stateReady(board, true), board.ready);
 });
 
+test("the setup Settings captures follow the harness details pane selectors (MET-1093)", () => {
+  const signin = SETUP_PASS.captures.find((c) => c.name === "setup-signin");
+  const limited = SETUP_PASS.captures.find((c) => c.name === "setup-limited");
+  assert.match(signin?.ready ?? "", /\[data-slot="harness-details"\]/);
+  assert.match(signin?.scroll ?? "", /\[data-slot="harness-details"\]/);
+  assert.match(limited?.click ?? "", /\[data-slot="harness-open"\]/);
+  assert.match(limited?.ready ?? "", /\[data-slot="harness-details"\]/);
+  assert.match(limited?.scroll ?? "", /\[data-slot="harness-details"\]/);
+});
+
 test("Logs, Docs, Settings and the setup flow have their state and setup shots (MET-1069)", () => {
   const names = STATE_CAPTURES.map((c) => c.name);
   for (const state of ["empty", "needs-you", "blocked", "limited"]) {
