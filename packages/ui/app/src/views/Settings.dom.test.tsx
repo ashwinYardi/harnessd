@@ -313,18 +313,23 @@ async function renderAt(hash: string) {
   for (let i = 0; i < 4; i++) await settle();
 }
 
-const picker = () =>
-  document.querySelector<HTMLButtonElement>(
-    '[data-slot="settings-scope"] [data-slot="select-trigger"]',
-  );
+const viewButton = (view: "global" | "project") =>
+  container?.querySelector<HTMLButtonElement>(
+    `[data-slot="settings-view"] button[data-view="${view}"]`,
+  ) ?? null;
 
-/** The scope names the open picker lists, in order. */
+const projectTrigger = () =>
+  container?.querySelector<HTMLButtonElement>(
+    '[data-slot="settings-project"] [data-slot="select-trigger"]',
+  ) ?? null;
+
+/** The Project names the open project Select lists, in order. */
 async function scopeNames(): Promise<string[]> {
   await act(async () => {
-    picker()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    projectTrigger()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
-  const popup = picker()?.getAttribute("aria-controls");
+  const popup = projectTrigger()?.getAttribute("aria-controls");
   const items = popup
     ? [
         ...(document
@@ -344,23 +349,68 @@ const subNav = () => {
   return navs[0] ?? [];
 };
 
-test("the picker lists Global, then each Project in name order, and the selected Project is the default", async () => {
+test("the Project view lists each Project in name order with the selected Project shown", async () => {
   projects = PROJECT_ROWS;
   await renderAt("#/p/web/settings/connections");
-  expect(picker()?.textContent).toContain("web");
-  expect(await scopeNames()).toEqual(["Global", "api", "web"]);
+  expect(viewButton("project")?.getAttribute("aria-pressed")).toBe("true");
+  expect(viewButton("global")?.getAttribute("aria-pressed")).toBe("false");
+  expect(projectTrigger()?.textContent).toContain("web");
+  expect(await scopeNames()).toEqual(["api", "web"]);
 });
 
-test("the legacy loop's picker lists Global and the repo, and the repo is the default", async () => {
+test("the Project switcher moves the shell to another Project", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  await scopeNames();
+  const item = (name: string) =>
+    [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')].find(
+      (el) => el.querySelector('[data-slot="scope-name"]')?.textContent === name,
+    );
+  await act(async () => {
+    item("api")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  expect(location.hash).toBe("#/p/api/settings/connections");
+  expect(projectTrigger()?.textContent).toContain("api");
+});
+
+test("the legacy loop's Project view shows the repo as its one disabled option", async () => {
   await renderAt("#/settings/connections");
-  expect(picker()?.textContent).toContain("harnessd");
-  expect(await scopeNames()).toEqual(["Global", "harnessd"]);
+  expect(viewButton("project")?.getAttribute("aria-pressed")).toBe("true");
+  expect(projectTrigger()?.textContent).toContain("harnessd");
+  expect(projectTrigger()?.disabled).toBe(true);
+});
+
+test("the Global button opens Global → Harnesses from a Project-only page", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/team");
+  await act(async () => {
+    viewButton("global")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  expect(location.hash).toBe("#/p/web/settings/harnesses?scope=global");
+  expect(viewButton("global")?.getAttribute("aria-pressed")).toBe("true");
+  expect(subNav()).toEqual(["Harnesses", "Connections"]);
+  expect(container?.querySelector('[data-slot="settings-project"]')).toBeNull();
+});
+
+test("Settings → Team links to Global → Harnesses", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/team");
+  const link = container?.querySelector<HTMLAnchorElement>('[data-slot="team-harnesses-link"]');
+  expect(link).not.toBeNull();
+  expect(link?.getAttribute("href")).toBe("#/p/web/settings/harnesses?scope=global");
+  expect(link?.textContent).toBe("Global → Harnesses");
+  expect(link?.parentElement?.textContent).toContain("Harness installs and sign-in live in ");
 });
 
 test("Global scope has no task source and no Linear mapping, and calls only global routes", async () => {
   projects = PROJECT_ROWS;
   await renderAt("#/p/web/settings/connections?scope=global");
-  expect(picker()?.textContent).toContain("Global");
+  expect(viewButton("global")?.getAttribute("aria-pressed")).toBe("true");
+  expect(container?.querySelector('[data-slot="settings-project"]')).toBeNull();
   expect(container?.querySelector('[data-slot="task-source"]')).toBeNull();
   expect(container?.querySelector('[data-slot="linear-mapping"]')).toBeNull();
   expect(calls).toContain("GET /api/config/sources");
@@ -430,6 +480,14 @@ test("each Team field shows its source, and a repo override says so", async () =
 test("Global scope labels the harness path and the port from the global layer", async () => {
   projects = PROJECT_ROWS;
   await renderAt("#/p/web/settings/harnesses?scope=global");
+  const opener = container?.querySelector<HTMLButtonElement>(
+    '[data-slot="harness-open"][data-harness="codex"]',
+  );
+  await act(async () => {
+    opener?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
   expect(labels(container)).toEqual(["from global"]);
   expect(container?.querySelector('[data-slot="value-source"]')?.textContent).toContain(
     "~/.harnessd/config.toml",
@@ -439,25 +497,21 @@ test("Global scope labels the harness path and the port from the global layer", 
 test("picking Global keeps the Project, survives a reload, and picking a Project goes back", async () => {
   projects = PROJECT_ROWS;
   await renderAt("#/p/web/settings/connections");
-  await scopeNames();
-  const item = (name: string) =>
-    [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')].find(
-      (el) => el.querySelector('[data-slot="scope-name"]')?.textContent === name,
-    );
   await act(async () => {
-    item("Global")?.click();
+    viewButton("global")?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   for (let i = 0; i < 3; i++) await settle();
   expect(location.hash).toBe("#/p/web/settings/connections?scope=global");
   expect(container?.querySelector('[data-slot="task-source"]')).toBeNull();
-  await scopeNames();
+  expect(viewButton("global")?.getAttribute("aria-pressed")).toBe("true");
   await act(async () => {
-    item("web")?.click();
+    viewButton("project")?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   for (let i = 0; i < 3; i++) await settle();
   expect(location.hash).toBe("#/p/web/settings/connections");
+  expect(viewButton("project")?.getAttribute("aria-pressed")).toBe("true");
 });
 
 test("the palette lists a Settings scope command for Global and each Project", async () => {

@@ -1,10 +1,12 @@
-// Settings → Harnesses (MET-28): one card per harness CLI, with its maker's logo. The card
-// shows what the status engine found and runs the fixed setup commands. During a sign-in it
-// shows the login link and device code, or the one command to copy (MET-59, part of MET-48).
-// OpenCode signs in per provider, so its card has one row per provider (MET-93).
-// Each card also shows the harness's live limit windows and any hold (MET-353, D-078).
-// A held card can end its hold (MET-400), and Recheck shows each fact it refreshed.
-// The binary path carries its value source (MET-1037).
+// Settings → Harnesses (MET-28): a compact grid of cards, each with its maker's logo tile,
+// version, state and one main action (MET-1093). The details open on demand in the shell's
+// detail pane (D-090): found, version, path and sign-in, the installer, providers, limits
+// and hold, recheck facts, the binary path, the action buttons and the job output. During a
+// sign-in the pane shows the login link and device code, or the one command to copy
+// (MET-59, part of MET-48). OpenCode signs in per provider, so its details have one row per
+// provider (MET-93). Each card also shows the harness's live limit windows and any hold
+// (MET-353, D-078). A held card can end its hold (MET-400), and Recheck shows each fact it
+// refreshed. The binary path carries its value source (MET-1037).
 
 import type {
   HarnessAction,
@@ -30,10 +32,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Load } from "../../api.ts";
 import { AgentStateLamp } from "../../components/agent-avatar.tsx";
-import { ServiceLogo } from "../../components/service-logo.tsx";
+import { HarnessLogoTile } from "../../components/service-logo.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Button, buttonVariants } from "../../components/ui/button.tsx";
-import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "../../components/ui/card.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
@@ -45,7 +46,6 @@ import { resetClock } from "../../lib/limits.ts";
 import { jobKey, providerList, providerRow } from "../../lib/opencode.ts";
 import { selectedProject } from "../../lib/projects.ts";
 import { hrefFor } from "../../lib/route.ts";
-import { harnessService } from "../../lib/services.ts";
 import { harnessSummary } from "../../lib/setup.ts";
 import {
   copyText,
@@ -70,9 +70,12 @@ import {
   setupJob,
   signinOpencodeProvider,
 } from "../../setupApi.ts";
+import { useDetailPane } from "../../shell/DetailPane.tsx";
 import { StateNote, StudioErrorState } from "../common.tsx";
+import { harnessPrimary, harnessStatus, MANUAL_INSTALL } from "./harnessCard.ts";
+import { HarnessPaneSlot, publishHarnessPane } from "./harnessPane.tsx";
 import { StateBadge } from "./parts.tsx";
-import { useValueSources, ValueSource } from "./ValueSource.tsx";
+import { useValueSources, ValueSource, ValueSourcesContext } from "./ValueSource.tsx";
 
 /** The message helper and the in-flight trackers live at module scope, so a remount of the
  * page (Settings → Connections and back) cannot start a second request for a harness whose
@@ -142,11 +145,20 @@ const ACTION_TEXT: Record<HarnessAction, string> = {
   signin: "Sign in",
 };
 
-/** Harnesses with no app install: their card copies the installer command instead (D-026, D-037). */
-const MANUAL_INSTALL: ReadonlySet<SetupHarnessId> = new Set(["opencode", "antigravity"]);
-
 /** Copy with a quiet confirmation: the label reads "Copied" for a moment. */
-function CopyButton({ text, label }: { text: string; label: string }) {
+function CopyButton({
+  text,
+  label,
+  showLabel = false,
+  variant = "outline",
+}: {
+  text: string;
+  label: string;
+  /** Show the label itself as the button text (the grid card's "Copy installer"). */
+  showLabel?: boolean;
+  /** The grid card's one main action is the filled primary button, as its Install is. */
+  variant?: "default" | "outline";
+}) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -164,9 +176,14 @@ function CopyButton({ text, label }: { text: string; label: string }) {
     }
   }
   return (
-    <Button aria-label={`Copy ${label}`} onClick={() => void onCopy()} size="sm" variant="outline">
+    <Button
+      aria-label={showLabel ? label : `Copy ${label}`}
+      onClick={() => void onCopy()}
+      size="sm"
+      variant={variant}
+    >
       {copied ? <CheckIcon aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
-      <span aria-hidden="true">{copied ? "Copied" : "Copy"}</span>
+      <span aria-hidden="true">{copied ? "Copied" : showLabel ? label : "Copy"}</span>
       <span aria-live="polite" className="sr-only">
         {copied ? "Copied" : ""}
       </span>
@@ -769,7 +786,7 @@ function RecheckFacts({ run }: { run: RecheckRun | undefined }) {
   );
 }
 
-function HarnessCardView({
+function HarnessDetails({
   card,
   job,
   onAction,
@@ -814,15 +831,6 @@ function HarnessCardView({
   /** This card's recheck or the page reload runs: every Recheck button on the card shows
    * it, disabled with a spinner and aria-busy, so a second press cannot land (R1). */
   const recheckBusy = checking || recheckRun?.running === true;
-  const status = !s.found
-    ? "Not found"
-    : !s.signedIn
-      ? "Not signed in"
-      : s.worktreeWrite
-        ? "Cannot write worktrees"
-        : s.warning
-          ? "Known bad version"
-          : "Ready";
   const primary: HarnessAction | undefined = !s.found
     ? "install"
     : !s.signedIn && !perProvider
@@ -830,22 +838,9 @@ function HarnessCardView({
       : s.warning
         ? "update"
         : undefined;
-  const logo = harnessService(card.id);
   return (
-    <Card className="shadow-[var(--shadow-1)]" data-harness={card.id}>
-      <CardHeader className="flex-wrap items-center">
-        <div className="min-w-0 flex-1">
-          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-            {logo && <ServiceLogo service={logo} />}
-            {card.name}
-            <StateBadge state={tone}>{status}</StateBadge>
-          </CardTitle>
-          <p className="mt-0.5 text-pretty text-muted-foreground text-xs">
-            {card.required
-              ? "Required: an agent on the team uses it."
-              : "Optional: no agent uses it yet."}
-          </p>
-        </div>
+    <div className="grid gap-3" data-harness={card.id} data-slot="harness-details">
+      <div className="flex justify-end">
         {/* The card's own recheck keeps the button busy too, so a second press while its
             request runs is impossible (R1). */}
         <Button
@@ -860,85 +855,83 @@ function HarnessCardView({
           {recheckBusy ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
           Recheck
         </Button>
-      </CardHeader>
-      <CardContent className="grid gap-3">
-        <dl className="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1.5 text-sm">
-          <dt className="text-muted-foreground text-xs leading-5">Found</dt>
-          <dd className="wrap-anywhere">{s.found ? "Yes" : (s.reason ?? "No")}</dd>
-          <dt className="text-muted-foreground text-xs leading-5">Version</dt>
-          <dd className="font-mono text-xs leading-5">{s.version ?? "Unknown"}</dd>
-          <dt className="text-muted-foreground text-xs leading-5">Path</dt>
-          <dd className="wrap-anywhere font-mono text-xs leading-5">{s.path ?? "None"}</dd>
-          <dt className="text-muted-foreground text-xs leading-5">Signed in</dt>
-          <dd>
-            {perProvider && s.found ? (
-              <span
-                className={cn(
-                  "wrap-anywhere",
-                  !s.signedIn &&
-                    (tone === "warn" ? "text-warning-foreground" : "text-destructive-foreground"),
-                )}
-              >
-                {s.signedIn ? "Yes, every provider below" : s.signIn}
-              </span>
-            ) : s.signedIn ? (
-              `Yes, ${s.signIn.replace(/^signed in ?/, "").replace(/^\((.*)\)$/, "$1") || "with the CLI"}`
-            ) : (
-              <span
-                className={
-                  tone === "warn" ? "text-warning-foreground" : "text-destructive-foreground"
-                }
-              >
-                {s.found ? "No" : "Install first"}
-              </span>
-            )}
-          </dd>
-        </dl>
-        {s.worktreeWrite && (
-          <p
-            className="rounded-lg bg-error-surface px-3 py-2 text-destructive-foreground text-xs"
-            role="alert"
-          >
-            {sentence(s.worktreeWrite.reason)} {s.worktreeWrite.fix}
+      </div>
+      <dl className="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1.5 text-sm">
+        <dt className="text-muted-foreground text-xs leading-5">Found</dt>
+        <dd className="wrap-anywhere">{s.found ? "Yes" : (s.reason ?? "No")}</dd>
+        <dt className="text-muted-foreground text-xs leading-5">Version</dt>
+        <dd className="font-mono text-xs leading-5">{s.version ?? "Unknown"}</dd>
+        <dt className="text-muted-foreground text-xs leading-5">Path</dt>
+        <dd className="wrap-anywhere font-mono text-xs leading-5">{s.path ?? "None"}</dd>
+        <dt className="text-muted-foreground text-xs leading-5">Signed in</dt>
+        <dd>
+          {perProvider && s.found ? (
+            <span
+              className={cn(
+                "wrap-anywhere",
+                !s.signedIn &&
+                  (tone === "warn" ? "text-warning-foreground" : "text-destructive-foreground"),
+              )}
+            >
+              {s.signedIn ? "Yes, every provider below" : s.signIn}
+            </span>
+          ) : s.signedIn ? (
+            `Yes, ${s.signIn.replace(/^signed in ?/, "").replace(/^\((.*)\)$/, "$1") || "with the CLI"}`
+          ) : (
+            <span
+              className={
+                tone === "warn" ? "text-warning-foreground" : "text-destructive-foreground"
+              }
+            >
+              {s.found ? "No" : "Install first"}
+            </span>
+          )}
+        </dd>
+      </dl>
+      {s.worktreeWrite && (
+        <p
+          className="rounded-lg bg-error-surface px-3 py-2 text-destructive-foreground text-xs"
+          role="alert"
+        >
+          {sentence(s.worktreeWrite.reason)} {s.worktreeWrite.fix}
+        </p>
+      )}
+      {s.warning && (
+        <p
+          className="rounded-lg bg-warning-surface px-3 py-2 text-warning-foreground text-xs"
+          role="note"
+        >
+          {s.warning}. Update now to fix it.
+        </p>
+      )}
+      {manualInstall && !s.found && card.commands.install && (
+        <div className="grid gap-1.5">
+          <p className="text-muted-foreground text-xs">
+            Run the official installer in a terminal, then press Recheck.
           </p>
-        )}
-        {s.warning && (
-          <p
-            className="rounded-lg bg-warning-surface px-3 py-2 text-warning-foreground text-xs"
-            role="note"
-          >
-            {s.warning}. Update now to fix it.
-          </p>
-        )}
-        {manualInstall && !s.found && card.commands.install && (
-          <div className="grid gap-1.5">
-            <p className="text-muted-foreground text-xs">
-              Run the official installer in a terminal, then press Recheck.
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <CopyField label="the installer command" text={card.commands.install} wrap />
-              <RecheckButton busy={recheckBusy} onRecheck={onRecheck} />
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <CopyField label="the installer command" text={card.commands.install} wrap />
+            <RecheckButton busy={recheckBusy} onRecheck={onRecheck} />
           </div>
-        )}
-        {children}
-        {/* The hold and its End hold show whenever the limits read reports one, even for a
+        </div>
+      )}
+      {children}
+      {/* The hold and its End hold show whenever the limits read reports one, even for a
             CLI the checks could not find (R3): the hold is still in force. */}
-        <LimitSection
-          busy={limitsBusy}
-          ending={endingHold}
-          found={s.found}
-          id={card.id}
-          load={limits}
-          name={card.name}
-          onEndHold={onEndHold}
-        />
-        <RecheckFacts run={recheckRun} />
-        <BinaryPath card={card} onSaved={onRecheck} />
-      </CardContent>
+      <LimitSection
+        busy={limitsBusy}
+        ending={endingHold}
+        found={s.found}
+        id={card.id}
+        load={limits}
+        name={card.name}
+        onEndHold={onEndHold}
+      />
+      <RecheckFacts run={recheckRun} />
+      <BinaryPath card={card} onSaved={onRecheck} />
       {/* A manual-install harness with no CLI has no action here: the installer block above is its action. */}
       {!(manualInstall && !s.found) && (
-        <CardFooter className="flex-wrap">
+        <div className="flex flex-wrap items-center gap-2 border-t pt-3">
           {(["install", "update", "signin"] as const).map((action) => {
             // Each button shows only when it can help: Sign in only while signed out.
             const show =
@@ -980,10 +973,10 @@ function HarnessCardView({
               </code>
             </span>
           )}
-        </CardFooter>
+        </div>
       )}
       {job && (
-        <div className="grid gap-2 px-4 pb-3">
+        <div className="grid gap-2">
           <JobOutput job={job} />
           {!perProvider && (
             <SigninPrompt
@@ -997,7 +990,113 @@ function HarnessCardView({
           )}
         </div>
       )}
-    </Card>
+    </div>
+  );
+}
+
+function HarnessGridCard({
+  card,
+  job,
+  checking,
+  hold,
+  recheckRun,
+  onAction,
+  onRecheck,
+  onOpen,
+}: {
+  card: HarnessCard;
+  job: Job | null;
+  checking: boolean;
+  hold: { until: string } | undefined;
+  recheckRun: RecheckRun | undefined;
+  onAction: (action: HarnessAction) => void;
+  onRecheck: () => void;
+  onOpen: () => void;
+}) {
+  const s = harnessSummary(card.id, card.checks);
+  const primary = harnessPrimary(card);
+  const status = harnessStatus(card, hold, new Date());
+  const busy = job?.state === "running";
+  const recheckBusy = checking || recheckRun?.running === true;
+  const nameId = `harness-name-${card.id}`;
+  const actionBusy = busy || (primary === "recheck" && recheckBusy);
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: the card is labelled by its name button
+    <div
+      aria-labelledby={nameId}
+      className="relative flex min-h-[140px] flex-col gap-3 rounded-xl border bg-card p-4 shadow-[var(--shadow-1)]"
+      data-harness={card.id}
+      data-slot="harness-card"
+      role="group"
+    >
+      <div className="flex items-start gap-3">
+        <HarnessLogoTile harness={card.id} />
+        <div className="grid min-w-0 flex-1 gap-0.5">
+          <button
+            {...keyboardActivate(onOpen)}
+            className="w-fit min-w-0 cursor-pointer truncate rounded-sm text-left font-semibold text-sm outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:ring-2 focus-visible:ring-ring"
+            data-harness={card.id}
+            data-slot="harness-open"
+            id={nameId}
+            onClick={onOpen}
+            type="button"
+          >
+            {card.name}
+          </button>
+          <span className="font-mono text-muted-foreground text-xs">{s.version ?? "Unknown"}</span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {status.limited ? (
+          <span className="flex" title={hold?.until}>
+            <AgentStateLamp state="limited" text={status.word} />
+          </span>
+        ) : (
+          <StateBadge state={status.state}>{status.word}</StateBadge>
+        )}
+        <span className="text-muted-foreground text-xs">
+          {card.required ? "Required" : "Optional"}
+        </span>
+      </div>
+      <div className="mt-auto flex justify-end">
+        {/* Above the name button's overlay, so the one action stays clickable. */}
+        <span className="relative z-10 inline-flex">
+          {primary === "copy-installer" ? (
+            <CopyButton
+              label="Copy installer"
+              showLabel
+              text={card.commands.install}
+              variant="default"
+            />
+          ) : primary === "recheck" ? (
+            <Button
+              aria-busy={actionBusy || undefined}
+              disabled={actionBusy}
+              focusableWhenDisabled
+              onClick={onRecheck}
+              size="sm"
+              variant="outline"
+            >
+              {actionBusy ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+              Recheck
+            </Button>
+          ) : (
+            <Button disabled={busy} onClick={() => onAction(primary)} size="sm" variant="default">
+              {busy ? (
+                <Spinner />
+              ) : primary === "install" ? (
+                <DownloadIcon aria-hidden="true" />
+              ) : primary === "signin" ? (
+                <LogInIcon aria-hidden="true" />
+              ) : (
+                <RefreshCwIcon aria-hidden="true" />
+              )}
+              {primary === "install" ? "Install" : primary === "signin" ? "Sign in" : "Update now"}
+            </Button>
+          )}
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -1026,6 +1125,20 @@ export function Harnesses({
   const [ending, setEnding] = useState<Partial<Record<SetupHarnessId, boolean>>>(() =>
     Object.fromEntries([...endInFlight].map((id) => [id, true as const])),
   );
+  const detail = useDetailPane();
+  const valueSources = useValueSources();
+
+  /** Opens one harness's details in the shell's detail pane (MET-1093, D-090). */
+  const showDetails = (card: Pick<HarnessCard, "id" | "name">) => {
+    detail.open({
+      id: `harness:${card.id}`,
+      title: card.name,
+      wide: true,
+      trigger: () =>
+        document.querySelector(`[data-slot="harness-open"][data-harness="${card.id}"]`),
+      render: () => <HarnessPaneSlot id={card.id} />,
+    });
+  };
 
   // The provider rows load with the cards, so one Recheck reads both.
   const loadProviders = useCallback(async () => {
@@ -1381,6 +1494,7 @@ export function Harnesses({
       const job = await runHarnessAction(card.id, action);
       const shown = stream.current?.started(job) ?? job;
       setJobs((j) => ({ ...j, [jobKey(shown)]: mergeJob(j[jobKey(shown)], shown) }));
+      showDetails(card);
     } catch (e) {
       toast.add({
         type: "error",
@@ -1395,10 +1509,63 @@ export function Harnesses({
       const job = await signinOpencodeProvider(provider);
       const shown = stream.current?.started(job) ?? job;
       setJobs((j) => ({ ...j, [jobKey(shown)]: mergeJob(j[jobKey(shown)], shown) }));
+      const ready = latestCards.current;
+      const opencode =
+        ready.status === "ready" ? ready.data.find((c) => c.id === "opencode") : undefined;
+      showDetails(opencode ?? { id: "opencode", name: "OpenCode" });
     } catch (e) {
       toast.add({ type: "error", title: "Sign in did not start", description: message(e) });
     }
   }
+
+  // Publish every ready card's details for the open pane after each render, so the pane
+  // stays fresh with the page's jobs, limits, holds, facts and checking state (MET-1093).
+  useEffect(() => {
+    if (cards.status !== "ready") return;
+    for (const card of cards.data) {
+      const hold = holdOf(card.id);
+      publishHarnessPane(
+        card.id,
+        // The pane renders outside Settings' provider, so the details carry the scope's
+        // value sources with them for the binary path label (MET-1093).
+        <ValueSourcesContext.Provider value={valueSources}>
+          <HarnessDetails
+            card={card}
+            checking={checking}
+            endingHold={ending[card.id] ?? false}
+            job={jobs[card.id] ?? null}
+            limits={limits[card.id]}
+            limitsBusy={limitsBusy[card.id] ?? false}
+            onAction={(a) => void act(card, a)}
+            onEndHold={hold === undefined ? undefined : () => void endHold(card.id)}
+            onRecheck={() => void recheckCard(card.id, true)}
+            recheckButtonRef={(button) => {
+              recheckButtons.current[card.id] = button;
+            }}
+            recheckRun={rechecks[card.id]}
+          >
+            {card.id === "opencode" && (
+              <OpencodeProviderList
+                busy={checking || rechecks[card.id]?.running === true}
+                found={harnessSummary(card.id, card.checks).found}
+                jobs={jobs}
+                load={providers}
+                onRecheck={() => void recheckCard(card.id, true)}
+                onSignin={(p) => void signinProvider(p)}
+              />
+            )}
+          </HarnessDetails>
+        </ValueSourcesContext.Provider>,
+      );
+    }
+  });
+  // The page unregisters its details when it goes, so an open slot reads "Not loaded".
+  useEffect(
+    () => () => {
+      for (const id of SETUP_HARNESSES) publishHarnessPane(id, undefined);
+    },
+    [],
+  );
 
   if (cards.status === "loading") {
     return (
@@ -1407,9 +1574,14 @@ export function Harnesses({
           <Spinner />
           Checking the harnesses
         </p>
-        <div aria-hidden="true" className="grid gap-3">
-          <Skeleton className="h-24" shape="card" />
-          <Skeleton className="h-24" shape="card" />
+        <div
+          aria-hidden="true"
+          className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
+          data-slot="harness-grid"
+        >
+          <Skeleton className="h-[140px]" shape="card" />
+          <Skeleton className="h-[140px]" shape="card" />
+          <Skeleton className="h-[140px]" shape="card" />
         </div>
       </div>
     );
@@ -1457,38 +1629,24 @@ export function Harnesses({
           Recheck all
         </Button>
       </div>
-      {cards.data.map((card) => {
-        const hold = holdOf(card.id);
-        return (
-          <HarnessCardView
+      <div
+        className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
+        data-slot="harness-grid"
+      >
+        {cards.data.map((card) => (
+          <HarnessGridCard
             card={card}
             checking={checking}
-            endingHold={ending[card.id] ?? false}
+            hold={holdOf(card.id)}
             job={jobs[card.id] ?? null}
             key={card.id}
-            limits={limits[card.id]}
-            limitsBusy={limitsBusy[card.id] ?? false}
             onAction={(a) => void act(card, a)}
-            onEndHold={hold === undefined ? undefined : () => void endHold(card.id)}
+            onOpen={() => showDetails(card)}
             onRecheck={() => void recheckCard(card.id, true)}
-            recheckButtonRef={(button) => {
-              recheckButtons.current[card.id] = button;
-            }}
             recheckRun={rechecks[card.id]}
-          >
-            {card.id === "opencode" && (
-              <OpencodeProviderList
-                busy={checking || rechecks[card.id]?.running === true}
-                found={harnessSummary(card.id, card.checks).found}
-                jobs={jobs}
-                load={providers}
-                onRecheck={() => void recheckCard(card.id, true)}
-                onSignin={(p) => void signinProvider(p)}
-              />
-            )}
-          </HarnessCardView>
-        );
-      })}
+          />
+        ))}
+      </div>
       <p className="text-muted-foreground text-xs">
         harnessd runs only these fixed commands. Keys go in only through each CLI's own sign-in.
       </p>

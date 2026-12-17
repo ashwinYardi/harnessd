@@ -1,4 +1,5 @@
 # D-029 The UI owns its code: shadcn/ui primitives, a brand token and real service logos
+> Amended 2026-12-17 by D-111: a Harnesses card's logo tile shows the logo in colour.
 Status: accepted 2026-11-20. Amends D-025. Issue: MET-32.
 
 - **Primitives.** Every file in `packages/ui/app/src/components/ui/` starts from the shadcn/ui base-nova registry (`npx shadcn add`, Base UI variant, MIT). harnessd then changes it, and the file header lists the changes. The exported names follow shadcn/ui (`DialogContent`, `TooltipContent`, `SelectContent`, `CardContent`, `TabsTrigger`, `TabsContent`). No file names or credits another product.

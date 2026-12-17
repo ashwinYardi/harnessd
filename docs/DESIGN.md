@@ -447,6 +447,6 @@ switch, after an undo and on window focus; no stream event carries a workflow ch
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/settings-dark.png">
-    <img src="screenshots/app/settings-light.png" alt="The Settings view with Harnesses, Connections and Team tabs and a status card for each coding CLI." width="720">
+    <img src="screenshots/app/settings-light.png" alt="The Settings view in its Project scope, with Global and Project views, a project switcher, and Connections and Team tabs." width="720">
   </picture>
 </p>

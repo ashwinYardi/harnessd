@@ -5,13 +5,15 @@
 // Recheck all in the header, and the palette commands the page registers.
 
 import type { HarnessLimits, RecheckAnswer, RecheckFact, RecheckFactId } from "@harnessd/shared";
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { toast } from "../../components/ui/toast.tsx";
 import type { ViewCommand } from "../../lib/commands.ts";
 import { resetClock } from "../../lib/limits.ts";
 import { expectReducedMotion } from "../../lib/motion-check.ts";
+import type { ShellContext } from "../../lib/route.ts";
+import { type Detail, DetailPaneProvider } from "../../shell/DetailPane.tsx";
 import { Harnesses } from "./Harnesses.tsx";
 
 const hour = 3_600_000;
@@ -215,9 +217,19 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       update: "agy update",
       signin: "agy login --no-browser",
     };
+    const claude = missingChecks.includes("claude-code")
+      ? missingCard("claude-code", "Claude Code")
+      : signedOutChecks.includes("claude-code")
+        ? signedOutCard("claude-code", "Claude Code")
+        : card("claude-code", "Claude Code");
+    const codex = missingChecks.includes("codex")
+      ? missingCard("codex", "Codex")
+      : signedOutChecks.includes("codex")
+        ? signedOutCard("codex", "Codex")
+        : card("codex", "Codex");
     const cards = [
-      card("claude-code", "Claude Code"),
-      card("codex", "Codex"),
+      claude,
+      codex,
       missingChecks.includes("opencode")
         ? missingCard("opencode", "OpenCode")
         : card("opencode", "OpenCode"),
@@ -263,6 +275,35 @@ let root: Root | undefined;
 let missingChecks: string[] = [];
 /** Harness ids whose GET /api/harnesses card is found but not signed in. */
 let signedOutChecks: string[] = [];
+/** Every detail the page opened through the stub pane provider, in order. */
+let opened: Detail[] = [];
+
+/**
+ * The Harnesses page inside a stub detail pane provider (MET-1093): open() stores the Detail
+ * and renders detail.render(shell) beside the page, as the shell does.
+ */
+function HarnessTestShell({
+  onCommands,
+}: {
+  onCommands?: ((commands: readonly ViewCommand[]) => void) | undefined;
+}) {
+  const [detail, setDetail] = useState<Detail | undefined>(undefined);
+  const open = (next: Detail) => {
+    opened.push(next);
+    setDetail(next);
+  };
+  return (
+    <DetailPaneProvider value={{ id: detail?.id, open }}>
+      <Harnesses onChecksChanged={() => undefined} setViewCommands={onCommands} />
+      {detail && (
+        <aside aria-labelledby="harness-test-pane-title" data-slot="harness-test-pane">
+          <h2 id="harness-test-pane-title">{detail.title}</h2>
+          <div data-slot="harness-test-pane-body">{detail.render({} as ShellContext)}</div>
+        </aside>
+      )}
+    </DetailPaneProvider>
+  );
+}
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -276,6 +317,7 @@ beforeEach(() => {
   recheckGate = undefined;
   missingChecks = [];
   signedOutChecks = [];
+  opened = [];
   harnessReads = 0;
   cardJobs = {};
   actionPosts = [];
@@ -377,11 +419,16 @@ async function push(type: string, data: unknown): Promise<void> {
 }
 
 async function render(onCommands?: (commands: readonly ViewCommand[]) => void): Promise<void> {
+  if (root) {
+    await act(async () => root?.unmount());
+    root = undefined;
+  }
+  container?.remove();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<Harnesses onChecksChanged={() => undefined} setViewCommands={onCommands} />);
+    root?.render(<HarnessTestShell onCommands={onCommands} />);
   });
   await settle();
 }
@@ -396,6 +443,7 @@ test("before the first limit read answers, each card shows a skeleton", async ()
     return fetchStub(input);
   });
   await render();
+  await openDetails("codex");
   expect(section("codex").querySelector("[data-slot=limit-loading]")).not.toBeNull();
   expect(section("codex").getAttribute("aria-busy")).toBe("true");
   release();
@@ -433,7 +481,10 @@ const section = (id: string): HTMLElement => {
 
 test("each window shows its percent as a number and a bar, its length and its reset time", async () => {
   await render();
-  const codex = section("codex");
+  const codex = (await openDetails("codex")).querySelector<HTMLElement>(
+    'section[aria-labelledby="limits-codex"]',
+  );
+  if (!codex) throw new Error("no codex limits section");
   const rows = [...codex.querySelectorAll<HTMLElement>("[data-slot=limit-window]")];
   expect(rows).toHaveLength(2);
   expect(rows[0]?.textContent).toContain("5 h window");
@@ -449,13 +500,15 @@ test("each window shows its percent as a number and a bar, its length and its re
   // 92 percent turns the bar amber, as the budget meter does.
   expect(rows[1]?.querySelector("[data-slot=limit-fill]")?.className).toContain("bg-warning");
   // A labelled window keeps the CLI's own name next to its length.
-  expect(section("claude-code").textContent).toContain("Current session · 5 h");
+  expect((await openDetails("claude-code")).textContent).toContain("Current session · 5 h");
 });
 
 test("a held harness shows 'Limited until' with the limited ring, never colour alone", async () => {
   await render();
-  const claude = section("claude-code");
-  const held = claude.querySelector<HTMLElement>("[data-slot=agent-state]");
+  const claude = (await openDetails("claude-code")).querySelector<HTMLElement>(
+    'section[aria-labelledby="limits-claude-code"]',
+  );
+  const held = claude?.querySelector<HTMLElement>("[data-slot=agent-state]");
   expect(held?.textContent).toBe(`Limited until ${resetClock(HOLD_UNTIL, new Date())}`);
   // Limited, as everywhere else in the app: cue red is only for needs you and blocked.
   expect(held?.dataset.state).toBe("limited");
@@ -463,19 +516,26 @@ test("a held harness shows 'Limited until' with the limited ring, never colour a
   expect(held?.parentElement?.getAttribute("title")).toBe(HOLD_UNTIL);
   expect(held?.querySelector("[data-slot=agent-state-lamp]")).not.toBeNull();
   // A harness with no hold shows no lamp.
-  expect(section("codex").querySelector("[data-slot=agent-state]")).toBeNull();
+  expect(
+    (await openDetails("codex")).querySelector(
+      'section[aria-labelledby="limits-codex"] [data-slot=agent-state]',
+    ),
+  ).toBeNull();
 });
 
 test("a failed read says so and how to retry; a harness with no source says runs detect it", async () => {
   limits.codex = { source: true, read: { reason: "codex app-server timed out after 5 s" } };
   limits["claude-code"] = "fail";
   await render();
+  await openDetails("codex");
   expect(section("codex").textContent).toBe(
     "LimitsCould not read the limit. codex app-server timed out after 5 s. Press Recheck to try again.",
   );
+  await openDetails("claude-code");
   expect(section("claude-code").querySelector("[role=alert]")?.textContent).toMatch(
     /^Could not read the limit\. .+ Press Recheck to try again\.$/,
   );
+  await openDetails("opencode");
   expect(section("opencode").textContent).toBe("LimitsLimits are detected from runs.");
 });
 
@@ -486,6 +546,7 @@ test("opening the page reads each limit once with a skeleton; Recheck reads them
     source: true,
     read: { windows: [{ usedPercent: 4, windowMinutes: 300, resetsAt: CODEX_RESET }] },
   };
+  const details = await openDetails("codex");
   // Hold the next limit answers, to see the loading state while the read runs.
   let release: () => void = () => undefined;
   const gate = new Promise<void>((done) => {
@@ -496,12 +557,9 @@ test("opening the page reads each limit once with a skeleton; Recheck reads them
     if (String(input).includes("/limits")) await gate;
     return plain(input);
   });
-  const recheck = [...(container?.querySelectorAll("button") ?? [])].find(
-    (b) => b.textContent === "Recheck",
-  );
-  expect(recheck).toBeDefined();
+  const recheck = buttonOf(details, "Recheck");
   await act(async () => {
-    recheck?.click();
+    recheck.click();
   });
   // The last read stays in place while the new one runs, marked busy, so the card does not jump.
   expect(section("codex").getAttribute("aria-busy")).toBe("true");
@@ -516,14 +574,32 @@ test("opening the page reads each limit once with a skeleton; Recheck reads them
 
 // --- MET-400: End hold ----------------------------------------------------------------
 
-/** The card of one harness: the one that holds its limits section. */
-const cardOf = (id: string): HTMLElement => {
-  const el = [...(container?.querySelectorAll<HTMLElement>('[data-slot="card"]') ?? [])].find(
-    (c) => c.querySelector(`section[aria-labelledby="limits-${id}"]`) !== null,
+/** The grid card of one harness on the page (never the detail pane's content). */
+const gridCard = (id: string): HTMLElement => {
+  const el = container?.querySelector<HTMLElement>(
+    `[data-slot="harness-card"][data-harness="${id}"]`,
   );
-  if (!el) throw new Error(`no card for ${id}`);
+  if (!el) throw new Error(`no grid card for ${id}`);
   return el;
 };
+
+/** Opens one harness's details in the stub pane and returns the details element. */
+async function openDetails(id: string): Promise<HTMLElement> {
+  const opener = container?.querySelector<HTMLButtonElement>(
+    `[data-slot="harness-open"][data-harness="${id}"]`,
+  );
+  if (!opener) throw new Error(`no details opener for ${id}`);
+  await act(async () => {
+    opener.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  const el = container?.querySelector<HTMLElement>(
+    `[data-slot="harness-details"][data-harness="${id}"]`,
+  );
+  if (!el) throw new Error(`no details for ${id}`);
+  return el;
+}
 
 /** The first button whose text is exactly `text`, inside `scope`. */
 const buttonOf = (scope: HTMLElement, text: string): HTMLButtonElement => {
@@ -541,24 +617,24 @@ const endHoldButtons = (): HTMLButtonElement[] =>
 
 test("a held card shows End hold with the line that says why it helps", async () => {
   await render();
+  const claude = await openDetails("claude-code");
   // Only the held card offers it, as a real button in the tab order.
   expect(endHoldButtons()).toHaveLength(1);
   expect(endHoldButtons()[0]?.tagName).toBe("BUTTON");
-  expect(cardOf("claude-code").textContent).toContain(
-    "It stays off until a run reaches the limit again.",
-  );
+  expect(claude.textContent).toContain("It stays off until a run reaches the limit again.");
   // A harness with no live limit read gets the line for its own case (D-078).
   limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
   await render();
-  expect(endHoldButtons()).toHaveLength(2);
-  expect(cardOf("opencode").textContent).toContain(
+  const opencode = await openDetails("opencode");
+  expect(endHoldButtons()).toHaveLength(1);
+  expect(opencode.textContent).toContain(
     "With no live limit read, it would otherwise run to its saved end.",
   );
 });
 
 test("End hold ends the hold: the lamp and the button go and Recheck takes the focus", async () => {
   await render();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   await act(async () => {
     buttonOf(claude, "End hold").click();
   });
@@ -575,7 +651,7 @@ test("End hold ends the hold: the lamp and the button go and Recheck takes the f
 test("End hold works with Enter and Space, and fires once", async () => {
   limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
   await render();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   const endHold = buttonOf(claude, "End hold");
   endHold.focus();
   await act(async () => {
@@ -588,7 +664,7 @@ test("End hold works with Enter and Space, and fires once", async () => {
   expect(holdEndCalls).toEqual(["claude-code"]);
   expect(document.activeElement).toBe(claude.querySelector("#recheck-claude-code"));
   // Space activates on keyup, like a native button.
-  const opencode = cardOf("opencode");
+  const opencode = await openDetails("opencode");
   const other = buttonOf(opencode, "End hold");
   other.focus();
   await act(async () => {
@@ -601,7 +677,7 @@ test("End hold works with Enter and Space, and fires once", async () => {
 test("a no_hold answer reports the no-op toast and leaves the hold on the card", async () => {
   holdEnd = "no_hold";
   await render();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   await act(async () => {
     buttonOf(claude, "End hold").click();
   });
@@ -617,8 +693,9 @@ test("a no_hold answer reports the no-op toast and leaves the hold on the card",
 test("a hold/end failure reports the route error in the toast", async () => {
   holdEnd = "fail";
   await render();
+  const claude = await openDetails("claude-code");
   await act(async () => {
-    buttonOf(cardOf("claude-code"), "End hold").click();
+    buttonOf(claude, "End hold").click();
   });
   await settle();
   const reported = toasts.find((t) => t.type === "error");
@@ -641,7 +718,7 @@ test("Recheck shows each fact's spinner, then its result and changed marks", asy
   });
   recheckGate = gate;
   await render();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   await act(async () => {
     buttonOf(claude, "Recheck").click();
   });
@@ -651,26 +728,29 @@ test("Recheck shows each fact's spinner, then its result and changed marks", asy
   expect(factRows(claude)).toHaveLength(5);
   // Every fact spins while it runs; the other cards have no panel yet.
   expect(factRows(claude).every((r) => r.querySelector('[data-slot="spinner"]'))).toBe(true);
-  expect(cardOf("codex").querySelector('[data-slot="recheck"]')).toBeNull();
+  expect((await openDetails("codex")).querySelector('[data-slot="recheck"]')).toBeNull();
   release();
   await settle();
   // The page-level reload ran behind the facts, so the card's limit was read again.
   expect(limitReads.filter((id) => id === "claude-code")).toHaveLength(2);
   expect(recheckCalls).toEqual(["claude-code"]);
-  const done = factRows(claude);
+  const claudeDone = await openDetails("claude-code");
+  const done = factRows(claudeDone);
   expect(done.every((r) => r.querySelector('[data-slot="spinner"]') === null)).toBe(true);
-  expect(panel?.getAttribute("aria-busy")).toBe("false");
+  expect(claudeDone.querySelector('[data-slot="recheck"]')?.getAttribute("aria-busy")).toBe(
+    "false",
+  );
   // The state is a word and a badge, and the changed fact carries the mark.
   expect(done[0]?.textContent).toContain("OK");
   expect(done[2]?.textContent).toContain("Changed");
   expect(done[3]?.textContent).toContain("Watch");
   expect(done[3]?.textContent).not.toContain("Changed");
-  expect(claude.textContent).toContain("held until");
+  expect(claudeDone.textContent).toContain("held until");
 });
 
 test("a held OpenCode card's Recheck shows the probe result in the limits fact", async () => {
   await render();
-  const opencode = cardOf("opencode");
+  const opencode = await openDetails("opencode");
   await act(async () => {
     buttonOf(opencode, "Recheck").click();
   });
@@ -685,12 +765,13 @@ test("a held OpenCode card's Recheck shows the probe result in the limits fact",
 test("a Recheck route failure reports a toast and closes the empty panel", async () => {
   recheckAnswers.codex = "fail";
   await render();
+  const codex = await openDetails("codex");
   await act(async () => {
-    buttonOf(cardOf("codex"), "Recheck").click();
+    buttonOf(codex, "Recheck").click();
   });
   await settle();
   expect(toasts.some((t) => t.type === "error" && String(t.title).includes("Recheck"))).toBe(true);
-  expect(cardOf("codex").querySelector('[data-slot="recheck"]')).toBeNull();
+  expect((await openDetails("codex")).querySelector('[data-slot="recheck"]')).toBeNull();
 });
 
 // --- MET-400: Recheck all -------------------------------------------------------------
@@ -718,12 +799,19 @@ test("Recheck all rechecks every card in place and is disabled while one runs", 
   expect(recheckAllButton().disabled).toBe(true);
   // Each card shows its own progress at once.
   for (const id of ["antigravity", "claude-code", "codex", "grok", "opencode"]) {
-    expect(cardOf(id).querySelector('[data-slot="recheck"]')).not.toBeNull();
+    expect((await openDetails(id)).querySelector('[data-slot="recheck"]')).not.toBeNull();
   }
   release();
   await settle();
   expect(recheckAllButton().disabled).toBe(false);
-  expect(factRows(container as HTMLElement)).toHaveLength(25);
+  let total = 0;
+  for (const id of ["antigravity", "claude-code", "codex", "grok", "opencode"]) {
+    const details = await openDetails(id);
+    const rows = factRows(details);
+    expect(rows).toHaveLength(5);
+    total += rows.length;
+  }
+  expect(total).toBe(25);
   // The page-level reload ran behind it, so every limit was read again.
   expect(limitReads.filter((id) => id === "codex")).toHaveLength(2);
 });
@@ -738,8 +826,9 @@ test("the palette carries End hold per held card and Recheck all, only while the
   expect(titles().some((t) => t.startsWith("End hold on Codex"))).toBe(false);
   expect(titles()).toContain("Recheck all harnesses");
   // Ending the hold removes that card's command; Recheck all stays.
+  const claude = await openDetails("claude-code");
   await act(async () => {
-    buttonOf(cardOf("claude-code"), "End hold").click();
+    buttonOf(claude, "End hold").click();
   });
   await settle();
   expect(titles()).not.toContain("End hold on Claude Code");
@@ -755,7 +844,7 @@ test("a double press while a card's recheck runs sends one POST", async () => {
   });
   recheckGate = gate;
   await render();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   const recheck = buttonOf(claude, "Recheck");
   await act(async () => {
     recheck.click();
@@ -784,8 +873,9 @@ test("a recheck in flight survives the page: switching away and back starts no s
   recheckGate = gate;
   const seen: ViewCommand[][] = [];
   await render((commands) => seen.push([...commands]));
+  const first = await openDetails("claude-code");
   await act(async () => {
-    buttonOf(cardOf("claude-code"), "Recheck").click();
+    buttonOf(first, "Recheck").click();
   });
   await settle();
   expect(recheckCalls).toEqual(["claude-code"]);
@@ -794,10 +884,11 @@ test("a recheck in flight survives the page: switching away and back starts no s
   await act(async () => {
     root?.unmount();
   });
+  root = undefined;
   container = undefined;
   await render((commands) => seen.push([...commands]));
   await settle();
-  const claude = cardOf("claude-code");
+  const claude = await openDetails("claude-code");
   const recheck = buttonOf(claude, "Recheck");
   // The adopted run keeps the button busy and the palette's Recheck all with it.
   expect(recheck.disabled).toBe(true);
@@ -826,8 +917,9 @@ test("Recheck all cannot start while a recheck runs, in the palette or on the pa
   recheckGate = gate;
   const seen: ViewCommand[][] = [];
   await render((commands) => seen.push([...commands]));
+  const claude = await openDetails("claude-code");
   await act(async () => {
-    buttonOf(cardOf("claude-code"), "Recheck").click();
+    buttonOf(claude, "Recheck").click();
   });
   await settle();
   expect(recheckCalls).toEqual(["claude-code"]);
@@ -868,9 +960,9 @@ test("a held harness with a missing CLI still shows End hold and works by keyboa
   missingChecks = ["opencode"];
   limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
   await render();
-  const opencode = cardOf("opencode");
+  expect(gridCard("opencode").textContent).toContain("Not found");
+  const opencode = await openDetails("opencode");
   // The checks could not find the CLI, yet the hold is in force and ends by keyboard.
-  expect(opencode.textContent).toContain("Not found");
   const endHold = buttonOf(opencode, "End hold");
   expect(opencode.textContent).toContain(
     "With no live limit read, it would otherwise run to its saved end.",
@@ -899,7 +991,7 @@ test("the installer block's Recheck is busy with its own POST and a double press
   });
   recheckGate = gate;
   await render();
-  const opencode = cardOf("opencode");
+  const opencode = await openDetails("opencode");
   const buttons = [...opencode.querySelectorAll<HTMLButtonElement>("button")].filter(
     (b) => b.textContent?.trim() === "Recheck",
   );
@@ -960,10 +1052,11 @@ test("reduced motion shows each end state at once: every Harnesses motion is a t
 
 test("the grok card shows found, version, path and signed-in state as Ready", async () => {
   await render();
-  const grok = cardOf("grok");
-  expect(grok.textContent).toContain("Grok");
-  expect(grok.textContent).toContain("Ready");
-  expect(grok.textContent).toContain("1.0.0");
+  const card = gridCard("grok");
+  expect(card.textContent).toContain("Grok");
+  expect(card.textContent).toContain("Ready");
+  expect(card.textContent).toContain("1.0.0");
+  const grok = await openDetails("grok");
   expect(grok.textContent).toContain("/bin/grok");
   expect(grok.textContent).toContain("Yes, with the CLI");
 });
@@ -971,8 +1064,8 @@ test("the grok card shows found, version, path and signed-in state as Ready", as
 test("a missing grok card shows its npm command and the Install action, not the manual installer block", async () => {
   missingChecks = ["grok"];
   await render();
-  const grok = cardOf("grok");
-  expect(grok.textContent).toContain("Not found");
+  expect(gridCard("grok").textContent).toContain("Not found");
+  const grok = await openDetails("grok");
   expect(grok.textContent).toContain(`Runs ${GROK_INSTALL}`);
   expect(grok.textContent).not.toContain("Run the official installer in a terminal");
   expect(grok.querySelector('[aria-label="Copy the installer command"]')).toBeNull();
@@ -987,8 +1080,8 @@ test("a missing grok card shows its npm command and the Install action, not the 
 test("a signed-out grok card shows Not signed in and the normal Sign in action", async () => {
   signedOutChecks = ["grok"];
   await render();
-  const grok = cardOf("grok");
-  expect(grok.textContent).toContain("Not signed in");
+  expect(gridCard("grok").textContent).toContain("Not signed in");
+  const grok = await openDetails("grok");
   expect(buttonOf(grok, "Sign in")).toBeDefined();
   // Grok signs in once per harness: no OpenCode provider rows.
   expect(grok.querySelector('[data-slot="provider-list"]')).toBeNull();
@@ -1000,7 +1093,7 @@ const now = () => new Date().toISOString();
 
 test("an update that ends before its POST answer does not stay busy", async () => {
   await render();
-  const grok = cardOf("grok");
+  const grok = await openDetails("grok");
   const runningJob = {
     id: "u1",
     harness: "grok",
@@ -1048,7 +1141,7 @@ test("a reload read with a finished job clears a local running copy", async () =
     startedAt: now(),
   };
   await render();
-  const grok = cardOf("grok");
+  const grok = await openDetails("grok");
   await act(async () => {
     buttonOf(grok, "Update now").click();
   });
@@ -1077,7 +1170,7 @@ test("a reload read with a finished job clears a local running copy", async () =
 test("a grok sign-in shows its link and code, then rechecks", async () => {
   signedOutChecks = ["grok"];
   await render();
-  const grok = cardOf("grok");
+  const grok = await openDetails("grok");
   const signinJob = {
     id: "s1",
     harness: "grok",
@@ -1120,7 +1213,7 @@ test("a grok sign-in shows its link and code, then rechecks", async () => {
 test("a failed antigravity sign-in names the error and the one human step", async () => {
   signedOutChecks = ["antigravity"];
   await render();
-  const antigravity = cardOf("antigravity");
+  const antigravity = await openDetails("antigravity");
   const signinJob = {
     id: "a1",
     harness: "antigravity",
@@ -1164,4 +1257,88 @@ test("a failed antigravity sign-in names the error and the one human step", asyn
   expect(actionPosts.filter((p) => p === "/api/harnesses/antigravity/signin").length).toBe(
     postsBefore + 1,
   );
+});
+
+// --- MET-1093: the compact Harness cards and the detail pane ----------------------------
+
+/** The accessible name of a button: its aria-label or its text. */
+const buttonName = (b: HTMLButtonElement) =>
+  (b.getAttribute("aria-label") ?? b.textContent ?? "").trim();
+
+test("each grid card shows one primary action per state", async () => {
+  missingChecks = ["claude-code", "opencode"];
+  signedOutChecks = ["codex"];
+  await render();
+  const claude = gridCard("claude-code");
+  const installs = [...claude.querySelectorAll("button")].filter(
+    (b) => buttonName(b) === "Install",
+  );
+  expect(installs).toHaveLength(1);
+  expect([...claude.querySelectorAll("button")].some((b) => buttonName(b) === "Sign in")).toBe(
+    false,
+  );
+  const codex = gridCard("codex");
+  expect(
+    [...codex.querySelectorAll("button")].filter((b) => buttonName(b) === "Sign in"),
+  ).toHaveLength(1);
+  const ready = gridCard("antigravity");
+  expect(
+    [...ready.querySelectorAll("button")].filter((b) => buttonName(b) === "Recheck"),
+  ).toHaveLength(1);
+  const opencode = gridCard("opencode");
+  expect(
+    [...opencode.querySelectorAll("button")].filter((b) => buttonName(b) === "Copy installer"),
+  ).toHaveLength(1);
+});
+
+test("Enter on a card's name button opens its details in the pane", async () => {
+  await render();
+  const opener = container?.querySelector<HTMLButtonElement>(
+    '[data-slot="harness-open"][data-harness="codex"]',
+  );
+  expect(opener).not.toBeNull();
+  await act(async () => {
+    opener?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(opened.at(-1)?.id).toBe("harness:codex");
+  const details = container?.querySelector<HTMLElement>(
+    '[data-slot="harness-details"][data-harness="codex"]',
+  );
+  expect(details?.textContent).toContain("Version");
+  expect(details?.textContent).toContain("Path");
+  expect(section("codex").querySelectorAll("[data-slot=limit-window]")).toHaveLength(2);
+});
+
+test("starting Sign in opens the card's details pane with the job output", async () => {
+  signedOutChecks = ["codex"];
+  await render();
+  const codex = gridCard("codex");
+  await act(async () => {
+    buttonOf(codex, "Sign in").click();
+  });
+  await settle();
+  expect(opened.at(-1)?.id).toBe("harness:codex");
+  const details = container?.querySelector<HTMLElement>(
+    '[data-slot="harness-details"][data-harness="codex"]',
+  );
+  expect(details?.querySelector('[role="status"]')?.textContent).toBe("Running");
+  expect(details?.textContent).toContain("codex login");
+});
+
+test("the grid card shows the colour logo tile, the terminal glyph tile and the mono version", async () => {
+  await render();
+  const claude = gridCard("claude-code");
+  const claudeTile = claude.querySelector<HTMLElement>('[data-slot="logo-tile"]');
+  expect(claudeTile).not.toBeNull();
+  expect(claudeTile?.querySelector("svg path")).not.toBeNull();
+  const grok = gridCard("grok");
+  const grokTile = grok.querySelector<HTMLElement>('[data-slot="logo-tile"]');
+  expect(grokTile).not.toBeNull();
+  expect(grokTile?.querySelector("svg")?.getAttribute("class")).toContain("lucide-terminal");
+  const version = claude.querySelector<HTMLElement>('[class*="font-mono"]');
+  expect(version?.textContent).toBe("1.0.0");
 });

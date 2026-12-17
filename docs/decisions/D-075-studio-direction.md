@@ -1,4 +1,5 @@
 # D-075 The Studio direction is the visual bar for every screen
+> Amended 2026-12-17 by D-111: a Harnesses card's logo tile shows the logo in colour.
 
 Status: accepted 2026-11-30 by the coordinator under the owner's handover. Builds on D-072. Amends D-025 (the shell look) and the MET-305 avatar rule ("harnessd's own generated shapes").
 
