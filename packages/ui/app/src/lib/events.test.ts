@@ -1099,23 +1099,14 @@ test("through the setup read: a finished daemon job wins over a local running co
   const server = fakeFetch();
   const timers = fakeTimers();
   const daemonJob = { ...job("g1", "ok"), harness: "grok", action: "update" } as Job;
-  const restore = jsonFetch({
-    "/api/harnesses": {
-      body: {
-        harnesses: [
-          {
-            id: "grok",
-            name: "Grok",
-            required: false,
-            bin: null,
-            checks: [],
-            commands: { install: "", update: "grok update", signin: "grok login" },
-            job: daemonJob,
-          },
-        ],
-      },
-    },
-  });
+  const harnessReads: Array<(res: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input) === "/api/harnesses") {
+      return new Promise<Response>((resolve) => harnessReads.push(resolve));
+    }
+    return { ok: true, status: 200, json: async () => ({}) } as Response;
+  }) as typeof fetch;
   try {
     const client = connectEvents({ fetch: server.fetch, timers, refetch: () => Promise.resolve() });
     let jobs: Record<string, Job> = {
@@ -1132,11 +1123,34 @@ test("through the setup read: a finished daemon job wins over a local running co
     client.onStatus(statuses.listener);
     const body = server.respond();
     await statuses.next((s) => s.connection === "live");
-    // The local job moved to a new object while the refill read was in flight.
+    body.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    for (let i = 0; i < 10 && harnessReads.length === 0; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(harnessReads.length, 1, "the refill's harness read is pending");
+    // The local job moves to a new object after the refill captured `before`, while the
+    // harness read is still open: only then is job !== before[key] true for this entry.
     jobs = {
       grok: { ...job("g1", "running"), harness: "grok", action: "update" } as Job,
     };
-    body.push(frame("snapshot-required", { reason: "too-old" }));
+    harnessReads.shift()?.({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        harnesses: [
+          {
+            id: "grok",
+            name: "Grok",
+            required: false,
+            bin: null,
+            checks: [],
+            commands: { install: "", update: "grok update", signin: "grok login" },
+            job: daemonJob,
+          },
+        ],
+      }),
+    } as Response);
     await statuses.next((s) => s.fresh);
     assert.equal(
       jobs.grok?.state,
@@ -1145,7 +1159,7 @@ test("through the setup read: a finished daemon job wins over a local running co
     );
     client.close();
   } finally {
-    restore();
+    globalThis.fetch = original;
   }
 });
 
