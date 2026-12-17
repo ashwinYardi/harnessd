@@ -466,7 +466,7 @@ const HARNESS_SPECS: Partial<Record<HarnessId, HarnessSpec>> = {
           ? { state: "fail", detail: "not signed in" }
           : { state: "warn", detail: "agy could not report sign-in status; update the CLI" },
     login: "agy login --no-browser",
-    loginArgs: ["login", "--no-browser"],
+    loginArgs: ["login"],
     minVersion: AGY_MIN_VERSION,
   },
   opencode: {

@@ -95,6 +95,12 @@ let recheckCalls: string[];
 let recheckGate: Promise<void> | undefined;
 let toasts: Array<{ title?: unknown; type?: string; description?: unknown }>;
 let offToast: () => void = () => undefined;
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+let harnessReads = 0;
+let cardJobs: Record<string, unknown> = {};
+let actionPosts: string[] = [];
+let postGates: Record<string, Promise<void>> = {};
+let postJobs: Record<string, unknown> = {};
 
 function defaults(): Record<string, HarnessLimits | "fail"> {
   return {
@@ -127,15 +133,20 @@ function defaults(): Record<string, HarnessLimits | "fail"> {
   };
 }
 
-const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const path = url.replace(/^https?:\/\/[^/]+/, "");
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   if (path.includes("/api/events")) {
-    return new Response(new ReadableStream<Uint8Array>(), {
-      headers: { "content-type": "text/event-stream" },
-    });
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
   }
   const limit = /^\/api\/harnesses\/([^/]+)\/limits$/.exec(path)?.[1];
   if (limit !== undefined) {
@@ -170,6 +181,25 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
       startedAt: new Date().toISOString(),
     });
   }
+  const actionPath = /^\/api\/harnesses\/([^/]+)\/(update|signin)$/.exec(path);
+  if (actionPath !== null && init?.method === "POST") {
+    actionPosts.push(path);
+    const gate = postGates[path];
+    if (gate !== undefined) await gate;
+    const configured = postJobs[path];
+    if (configured !== undefined) return json(configured);
+    const id = actionPath[1] as string;
+    const action = actionPath[2] as "update" | "signin";
+    return json({
+      id: `job-${action}-${id}`,
+      harness: id,
+      action,
+      command: action === "update" ? `${id} update` : `${id} login`,
+      state: "running",
+      lines: [],
+      startedAt: new Date().toISOString(),
+    });
+  }
   const recheckId = /^\/api\/harnesses\/([^/]+)\/recheck$/.exec(path)?.[1];
   if (recheckId !== undefined) {
     recheckCalls.push(recheckId);
@@ -179,23 +209,38 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
     return json(answer ?? { facts: [] });
   }
   if (path === "/api/harnesses") {
-    return json({
-      harnesses: [
-        card("claude-code", "Claude Code"),
-        card("codex", "Codex"),
-        missingChecks.includes("opencode")
-          ? missingCard("opencode", "OpenCode")
-          : card("opencode", "OpenCode"),
-        card("antigravity", "Antigravity"),
-        missingChecks.includes("grok")
+    harnessReads += 1;
+    const antigravityCommands = {
+      install: "",
+      update: "agy update",
+      signin: "agy login --no-browser",
+    };
+    const cards = [
+      card("claude-code", "Claude Code"),
+      card("codex", "Codex"),
+      missingChecks.includes("opencode")
+        ? missingCard("opencode", "OpenCode")
+        : card("opencode", "OpenCode"),
+      {
+        ...(signedOutChecks.includes("antigravity")
+          ? signedOutCard("antigravity", "Antigravity")
+          : card("antigravity", "Antigravity")),
+        commands: antigravityCommands,
+      },
+      missingChecks.includes("grok")
+        ? {
+            ...missingCard("grok", "Grok"),
+            commands: { ...missingCard("grok", "Grok").commands, install: GROK_INSTALL },
+          }
+        : signedOutChecks.includes("grok")
           ? {
-              ...missingCard("grok", "Grok"),
-              commands: { ...missingCard("grok", "Grok").commands, install: GROK_INSTALL },
+              ...signedOutCard("grok", "Grok"),
+              commands: { install: "", update: "grok update", signin: "grok login" },
             }
-          : signedOutChecks.includes("grok")
-            ? signedOutCard("grok", "Grok")
-            : card("grok", "Grok"),
-      ],
+          : card("grok", "Grok"),
+    ];
+    return json({
+      harnesses: cards.map((c) => ({ ...c, job: cardJobs[c.id] ?? c.job ?? null })),
     });
   }
   if (path === "/api/setup/opencode/providers") return json({ providers: [] });
@@ -231,6 +276,11 @@ beforeEach(() => {
   recheckGate = undefined;
   missingChecks = [];
   signedOutChecks = [];
+  harnessReads = 0;
+  cardJobs = {};
+  actionPosts = [];
+  postGates = {};
+  postJobs = {};
   // The full answer each Recheck gives; the `recheck` events are covered by the shared
   // client's own tests, so the panel's rendering reads from the answer here.
   recheckAnswers = {
@@ -316,6 +366,14 @@ async function settle(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
+}
+
+/** Pushes one server-sent event frame through the held stream. */
+async function push(type: string, data: unknown): Promise<void> {
+  await act(async () => {
+    stream?.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 }
 
 async function render(onCommands?: (commands: readonly ViewCommand[]) => void): Promise<void> {
@@ -934,4 +992,176 @@ test("a signed-out grok card shows Not signed in and the normal Sign in action",
   expect(buttonOf(grok, "Sign in")).toBeDefined();
   // Grok signs in once per harness: no OpenCode provider rows.
   expect(grok.querySelector('[data-slot="provider-list"]')).toBeNull();
+});
+
+// --- MET-1094: job end and sign-in ------------------------------------------------------
+
+const now = () => new Date().toISOString();
+
+test("an update that ends before its POST answer does not stay busy", async () => {
+  await render();
+  const grok = cardOf("grok");
+  const runningJob = {
+    id: "u1",
+    harness: "grok",
+    action: "update",
+    command: "grok update",
+    state: "running",
+    lines: [],
+    startedAt: now(),
+  };
+  postJobs["/api/harnesses/grok/update"] = runningJob;
+  let open: () => void = () => undefined;
+  postGates["/api/harnesses/grok/update"] = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  await act(async () => {
+    buttonOf(grok, "Update now").click();
+  });
+  await settle();
+  expect(actionPosts).toContain("/api/harnesses/grok/update");
+  await push("job", {
+    ...runningJob,
+    state: "ok",
+    lines: ["Already up to date (1.0.112)"],
+    exitCode: 0,
+  });
+  expect(grok.querySelector('[role="status"]')?.textContent).toBe("Done");
+  expect(buttonOf(grok, "Update now").disabled).toBe(false);
+  await act(async () => {
+    open();
+  });
+  await settle();
+  expect(grok.querySelector('[role="status"]')?.textContent).toBe("Done");
+  expect(buttonOf(grok, "Update now").disabled).toBe(false);
+  expect(toasts.some((t) => String(t.title).endsWith("finished"))).toBe(true);
+});
+
+test("a reload read with a finished job clears a local running copy", async () => {
+  postJobs["/api/harnesses/grok/update"] = {
+    id: "j-fail",
+    harness: "grok",
+    action: "update",
+    command: "grok update",
+    state: "running",
+    lines: [],
+    startedAt: now(),
+  };
+  await render();
+  const grok = cardOf("grok");
+  await act(async () => {
+    buttonOf(grok, "Update now").click();
+  });
+  await settle();
+  expect(buttonOf(grok, "Update now").disabled).toBe(true);
+  cardJobs.grok = {
+    id: "j-fail",
+    harness: "grok",
+    action: "update",
+    command: "grok update",
+    state: "failed",
+    exitCode: 1,
+    lines: ["update failed"],
+    startedAt: now(),
+  };
+  const readsBefore = harnessReads;
+  await act(async () => {
+    buttonOf(grok, "Recheck").click();
+  });
+  await settle();
+  expect(harnessReads).toBeGreaterThan(readsBefore);
+  expect(grok.textContent).toContain("Failed (exit 1)");
+  expect(buttonOf(grok, "Update now").disabled).toBe(false);
+});
+
+test("a grok sign-in shows its link and code, then rechecks", async () => {
+  signedOutChecks = ["grok"];
+  await render();
+  const grok = cardOf("grok");
+  const signinJob = {
+    id: "s1",
+    harness: "grok",
+    action: "signin",
+    command: "grok login",
+    state: "running",
+    lines: [],
+    startedAt: now(),
+  };
+  postJobs["/api/harnesses/grok/signin"] = signinJob;
+  await act(async () => {
+    buttonOf(grok, "Sign in").click();
+  });
+  await settle();
+  expect(actionPosts).toContain("/api/harnesses/grok/signin");
+  await push("job", {
+    ...signinJob,
+    url: "https://example.test/device",
+    code: "ABCD-WXYZ",
+  });
+  const link = [...grok.querySelectorAll("a")].find((a) =>
+    a.textContent?.includes("Open sign-in page"),
+  );
+  expect(link?.getAttribute("href")).toBe("https://example.test/device");
+  expect(grok.textContent).toContain("ABCD-WXYZ");
+  const readsBefore = harnessReads;
+  await push("job", {
+    ...signinJob,
+    state: "ok",
+    exitCode: 0,
+    url: "https://example.test/device",
+    code: "ABCD-WXYZ",
+  });
+  await settle();
+  expect(harnessReads).toBeGreaterThan(readsBefore);
+  expect(grok.querySelector('[data-slot="signin-steps"]')).toBeNull();
+  expect(grok.querySelector('[aria-label="Copy the command"]')).toBeNull();
+});
+
+test("a failed antigravity sign-in names the error and the one human step", async () => {
+  signedOutChecks = ["antigravity"];
+  await render();
+  const antigravity = cardOf("antigravity");
+  const signinJob = {
+    id: "a1",
+    harness: "antigravity",
+    action: "signin",
+    command: "agy login",
+    state: "running",
+    lines: [],
+    startedAt: now(),
+  };
+  postJobs["/api/harnesses/antigravity/signin"] = signinJob;
+  await act(async () => {
+    buttonOf(antigravity, "Sign in").click();
+  });
+  await settle();
+  expect(actionPosts).toContain("/api/harnesses/antigravity/signin");
+  await push("job", {
+    ...signinJob,
+    state: "failed",
+    exitCode: 1,
+    lines: ["error: callback timed out"],
+  });
+  await settle();
+  const alert = antigravity.querySelector('[role="alert"]');
+  expect(alert?.textContent).toBe("error: callback timed out");
+  expect(alert?.className).toContain("bg-error-surface");
+  expect(antigravity.textContent).toContain(
+    "If the CLI asks you to type a code or key, run this in a terminal, then press Recheck.",
+  );
+  expect(antigravity.querySelector('[aria-label="Copy the command"]')).not.toBeNull();
+  expect(antigravity.textContent).toContain("agy login --no-browser");
+  expect(buttonOf(antigravity, "Sign in again")).toBeDefined();
+  expect(
+    [...antigravity.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Sign in"),
+  ).toBe(false);
+  const postsBefore = actionPosts.filter((p) => p === "/api/harnesses/antigravity/signin").length;
+  postJobs["/api/harnesses/antigravity/signin"] = { ...signinJob, id: "a2" };
+  await act(async () => {
+    buttonOf(antigravity, "Sign in again").click();
+  });
+  await settle();
+  expect(actionPosts.filter((p) => p === "/api/harnesses/antigravity/signin").length).toBe(
+    postsBefore + 1,
+  );
 });

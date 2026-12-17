@@ -29,6 +29,7 @@ import type { EventsClient } from "./lib/events.ts";
 import { jobKey } from "./lib/opencode.ts";
 import { projectPath, scopedPath } from "./lib/projects.ts";
 import type { SecretId, SecretState } from "./lib/secrets.ts";
+import { mergeJob } from "./lib/signin.ts";
 
 /**
  * A `job` event's view narrowed to the setup harnesses (MET-293). The setup routes run only
@@ -65,7 +66,7 @@ export function registerHarnessRefill(
     apply(harnesses, (current) => {
       const jobs = jobsFromHarnesses(harnesses);
       for (const [key, job] of Object.entries(current)) {
-        if (job !== before[key]) jobs[key] = job;
+        if (job !== before[key]) jobs[key] = mergeJob(jobs[key], job);
       }
       return jobs;
     });
