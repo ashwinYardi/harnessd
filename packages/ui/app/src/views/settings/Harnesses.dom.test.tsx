@@ -100,6 +100,10 @@ let offToast: () => void = () => undefined;
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 let harnessReads = 0;
 let cardJobs: Record<string, unknown> = {};
+/** Saved binary paths per harness id, as GET /api/harnesses answers them. */
+let harnessBins: Record<string, string | null> = {};
+/** POST /api/harnesses/<id>/path calls, in order. */
+let pathPosts: Array<{ id: string; path: string | null }> = [];
 let actionPosts: string[] = [];
 let postGates: Record<string, Promise<void>> = {};
 let postJobs: Record<string, unknown> = {};
@@ -161,6 +165,13 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
         : raw;
     if (answer === "fail") return json({ error: "internal", message: "daemon away" }, 502);
     return json(answer ?? { source: false });
+  }
+  const pathId = /^\/api\/harnesses\/([^/]+)\/path$/.exec(path)?.[1];
+  if (pathId !== undefined && init?.method === "POST") {
+    const body = JSON.parse(String(init.body)) as { path: string | null };
+    pathPosts.push({ id: pathId, path: body.path });
+    harnessBins[pathId] = body.path;
+    return json({ bin: body.path });
   }
   const holdEndId = /^\/api\/harnesses\/([^/]+)\/hold\/end$/.exec(path)?.[1];
   if (holdEndId !== undefined) {
@@ -252,7 +263,11 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
           : card("grok", "Grok"),
     ];
     return json({
-      harnesses: cards.map((c) => ({ ...c, job: cardJobs[c.id] ?? c.job ?? null })),
+      harnesses: cards.map((c) => ({
+        ...c,
+        bin: c.id in harnessBins ? harnessBins[c.id] : c.bin,
+        job: cardJobs[c.id] ?? c.job ?? null,
+      })),
     });
   }
   if (path === "/api/setup/opencode/providers") return json({ providers: [] });
@@ -320,6 +335,8 @@ beforeEach(() => {
   opened = [];
   harnessReads = 0;
   cardJobs = {};
+  harnessBins = {};
+  pathPosts = [];
   actionPosts = [];
   postGates = {};
   postJobs = {};
@@ -1341,4 +1358,36 @@ test("the grid card shows the colour logo tile, the terminal glyph tile and the 
   expect(grokTile?.querySelector("svg")?.getAttribute("class")).toContain("lucide-terminal");
   const version = claude.querySelector<HTMLElement>('[class*="font-mono"]');
   expect(version?.textContent).toBe("1.0.0");
+});
+
+test("switching the open harness resets the binary path and Save writes only to the new one", async () => {
+  harnessBins = { "claude-code": "/saved/claude", codex: "/saved/codex" };
+  await render();
+  const claude = await openDetails("claude-code");
+  const claudeInput = claude.querySelector<HTMLInputElement>("#bin-claude-code");
+  expect(claudeInput?.value).toBe("/saved/claude");
+  const setValue = async (input: HTMLInputElement | null, value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  // Type a path for Claude Code, but do not save it.
+  await setValue(claudeInput, "/typed/claude");
+  expect(claude.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(false);
+  // Opening Codex while the pane is already open mounts fresh details for Codex.
+  const codex = await openDetails("codex");
+  const codexInput = codex.querySelector<HTMLInputElement>("#bin-codex");
+  const save = codex.querySelector<HTMLButtonElement>("button[type=submit]");
+  expect(codexInput?.value).toBe("/saved/codex");
+  expect(save?.disabled).toBe(true);
+  // Saving Codex writes only Codex's path, never the typed Claude Code path.
+  await setValue(codexInput, "/saved/codex-2");
+  expect(save?.disabled).toBe(false);
+  await act(async () => {
+    save?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(pathPosts).toEqual([{ id: "codex", path: "/saved/codex-2" }]);
 });

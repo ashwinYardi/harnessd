@@ -928,7 +928,7 @@ function HarnessDetails({
         onEndHold={onEndHold}
       />
       <RecheckFacts run={recheckRun} />
-      <BinaryPath card={card} onSaved={onRecheck} />
+      <BinaryPath card={card} key={card.id} onSaved={onRecheck} />
       {/* A manual-install harness with no CLI has no action here: the installer block above is its action. */}
       {!(manualInstall && !s.found) && (
         <div className="flex flex-wrap items-center gap-2 border-t pt-3">

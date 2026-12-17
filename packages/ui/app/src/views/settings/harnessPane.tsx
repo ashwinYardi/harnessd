@@ -2,7 +2,7 @@
 // renders a slot by harness id; the page publishes each ready card's details after every
 // render, so the open pane stays fresh with the page's state.
 import type { SetupHarnessId } from "@harnessd/shared";
-import { type ReactNode, useSyncExternalStore } from "react";
+import { Fragment, type ReactNode, useSyncExternalStore } from "react";
 import { StateNote } from "../common.tsx";
 
 const panes = new Map<SetupHarnessId, ReactNode>();
@@ -40,5 +40,7 @@ export function HarnessPaneSlot({ id }: { id: SetupHarnessId }) {
   if (node === undefined) {
     return <StateNote word="Not loaded">Open Settings → Harnesses to load this harness.</StateNote>;
   }
-  return <>{node}</>;
+  // Key by harness id, so switching the open detail mounts fresh details and local state
+  // such as the binary path field never carries over from the previous harness.
+  return <Fragment key={id}>{node}</Fragment>;
 }
