@@ -1205,10 +1205,10 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   });
   for (const text of [
     "Reply with strict JSON only",
-    "Split rule: plan ONE part by default.",
+    "One-outcome rule (D-110): plan ONE part by default.",
     '"reason" must say why the issue stayed one part or why it split',
     "L is not allowed",
-    "harnessd adds the QA sub-issue itself",
+    "harnessd runs QA on the issue's own PR",
     "## Coordinator instructions\nKeep parts small.",
     "## Issue MET-40: Agents show avatars",
     "- [ ] Avatars show",
@@ -1269,13 +1269,13 @@ test("the plan prompt lists each Project repo with its path and origin (MET-454)
 
 test("the plan prompt makes one part the default and asks for a stated split reason (D-071)", () => {
   const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
-  assert.match(prompt, /plan ONE part by default/);
-  assert.match(prompt, /The ticket already is the breakdown/);
-  assert.match(prompt, /Split only for a reason you state/);
+  assert.match(prompt, /One-outcome rule \(D-110\): plan ONE part by default/);
+  assert.match(prompt, /harnessd builds the first part on this issue, on one branch with one PR/);
+  assert.match(prompt, /each part after the first as a new Backlog issue/);
   assert.match(prompt, /will not fit one part of size M/);
-  assert.match(prompt, /independent chunks/);
-  assert.match(prompt, /about 10 to 15 minutes of fixed cost/);
-  assert.match(prompt, /parts run one after another/);
+  assert.match(prompt, /independent outcomes/);
+  assert.match(prompt, /it needs a second repo/);
+  assert.match(prompt, /becomes a new issue that builds after it/);
   assert.match(prompt, /a frontend part may also change daemon, shared and CLI files/);
   assert.match(
     prompt,

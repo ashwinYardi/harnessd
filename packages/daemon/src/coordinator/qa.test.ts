@@ -2988,6 +2988,101 @@ test("QA not judged twice records the reasons on QA, and the parent names the QA
   );
 });
 
+test("QA as a stage approves with one comment and no move (D-110)", async () => {
+  const same = issue("MET-53", {
+    description: partMarker("backend"),
+    state: "In Progress",
+    size: "M",
+    doneWhen: parent.doneWhen,
+  });
+  const result: QaRunResult = {
+    outcome: "approved",
+    reviews: [{ part: same, pr: pr(7, same.key), decision: "approve", failing: [] }],
+  };
+  const s = settleDeps();
+  const state = emptyLoopState();
+  assert.equal(await settleQa(state, { qa: same, parent: same }, result, s.deps), "approved");
+  assert.equal(s.comments.length, 1);
+  assert.deepEqual(s.moves, []);
+});
+
+test("QA as a stage sends the issue back to Ready once and posts no round comment (D-110)", async () => {
+  const same = issue("MET-53", {
+    description: partMarker("backend"),
+    state: "In Review",
+    size: "M",
+    doneWhen: parent.doneWhen,
+  });
+  const result: QaRunResult = {
+    outcome: "changes_requested",
+    reviews: [
+      {
+        part: same,
+        pr: pr(7, same.key),
+        decision: "request_changes",
+        failing: ["It fails"],
+      },
+    ],
+  };
+  const s = settleDeps();
+  const state = emptyLoopState();
+  assert.equal(await settleQa(state, { qa: same, parent: same }, result, s.deps), "sent_back");
+  assert.deepEqual(s.moves, [{ issueId: same.id, state: "Ready" }]);
+  assert.ok(!s.comments.some((comment) => comment.body.includes("did not pass")));
+});
+
+test("a 4th failed round of QA as a stage moves the issue to Needs input once (D-110)", async () => {
+  const same = issue("MET-53", {
+    description: partMarker("backend"),
+    state: "In Review",
+    size: "M",
+    doneWhen: parent.doneWhen,
+  });
+  const result: QaRunResult = {
+    outcome: "changes_requested",
+    reviews: [
+      {
+        part: same,
+        pr: pr(7, same.key),
+        decision: "request_changes",
+        failing: ["It fails"],
+      },
+    ],
+  };
+  const s = settleDeps();
+  const state = emptyLoopState();
+  state.qaFailures[same.id] = 3;
+  assert.equal(await settleQa(state, { qa: same, parent: same }, result, s.deps), "escalated");
+  assert.deepEqual(s.moves, [{ issueId: same.id, state: "Needs input" }]);
+  assert.ok(s.comments.some((comment) => comment.body.includes("is in Needs input")));
+});
+
+test("a not-judged-only round of QA as a stage makes no move and returns requeued (D-110)", async () => {
+  const same = issue("MET-53", {
+    description: partMarker("backend"),
+    state: "In Review",
+    size: "M",
+    doneWhen: parent.doneWhen,
+  });
+  const result: QaRunResult = {
+    outcome: "error",
+    reviews: [
+      {
+        part: same,
+        pr: pr(7, same.key),
+        decision: "error",
+        failing: [],
+        setup: true,
+        error: "boom",
+      },
+    ],
+  };
+  const s = settleDeps();
+  const state = emptyLoopState();
+  assert.equal(await settleQa(state, { qa: same, parent: same }, result, s.deps), "requeued");
+  assert.deepEqual(s.moves, []);
+});
+
 test("a failed move to Needs input records nothing for that issue (MET-440)", async () => {
   resetQaAppFailures();
   const h = harness({ replies: [verdict([false, true])] });

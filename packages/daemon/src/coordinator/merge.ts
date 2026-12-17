@@ -275,6 +275,18 @@ function parentIssue(entry: PendingMerge): NoticeIssue {
   return { key: entry.parentKey, url: entry.parentUrl };
 }
 
+/** The QA sub-issue an entry writes to, or undefined for QA none or QA as a stage (D-084, D-110). */
+function qaIssueOf(entry: PendingMerge): { id: string; key: string } | undefined {
+  return entry.qaId === "" || entry.qaId === entry.parentId
+    ? undefined
+    : { id: entry.qaId, key: entry.qaKey };
+}
+
+/** True for the merge of an issue built on itself (D-110). */
+function onIssue(entry: PendingMerge): boolean {
+  return entry.prs.length > 0 && entry.prs.every((pr) => pr.partId === entry.parentId);
+}
+
 function noticePr(pr: { number: number; url: string }): NoticePr {
   return { number: pr.number, url: pr.url };
 }
@@ -474,7 +486,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
 
   /** QA approved another commit: QA runs again on the new head. No failure is counted. */
   async function headMoved(entry: PendingMerge, pr: MergePr, head: string): Promise<void> {
-    if (entry.qaId === "") {
+    if (qaIssueOf(entry) === undefined) {
       // A part with QA none: the loop queues it again once the new head has its review.
       log(`${pr.partKey}: PR #${pr.number} moved from ${short(pr.sha)} to ${short(head)}`);
       drop(entry);
@@ -518,12 +530,14 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`comment on ${entry.parentKey}`, () =>
       deps.linear.comment(
         entry.parentId,
-        `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaId === "" ? entry.parentKey : `${entry.qaKey} and ${entry.parentKey}`} ${entry.qaId === "" ? "is" : "are"} in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
+        `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${qaIssueOf(entry) === undefined ? entry.parentKey : `${entry.qaKey} and ${entry.parentKey}`} ${qaIssueOf(entry) === undefined ? "is" : "are"} in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
       ),
     );
     const next =
-      entry.qaId === "" ? NEXT_STEP.mergeGate(keys) : NEXT_STEP.qa(entry.qaKey, entry.parentKey);
-    if (entry.qaId !== "") {
+      qaIssueOf(entry) === undefined
+        ? NEXT_STEP.mergeGate(keys)
+        : NEXT_STEP.qa(entry.qaKey, entry.parentKey);
+    if (qaIssueOf(entry) !== undefined) {
       await safely(`move ${entry.qaKey} to Needs input`, () =>
         toNeedsInput({ id: entry.qaId, key: entry.qaKey }, { reason, next }),
       );
@@ -531,7 +545,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`move ${entry.parentKey} to Needs input`, () =>
       toNeedsInput(
         { id: entry.parentId, key: entry.parentKey },
-        { reason: entry.qaId === "" ? reason : qaParentReason(entry.qaKey, reason), next },
+        {
+          reason: qaIssueOf(entry) === undefined ? reason : qaParentReason(entry.qaKey, reason),
+          next,
+        },
       ),
     );
     await safely("send the notice", () =>
@@ -578,7 +595,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       await safely(`re-queue ${pr.partKey}`, () => deps.linear.moveTo(pr.partId, "Ready"));
       log(`${pr.partKey}: PR #${pr.number} cannot merge, sent back`);
     }
-    if (entry.qaId === "") return;
+    if (qaIssueOf(entry) === undefined) return;
     await safely(`comment on ${entry.qaKey}`, () =>
       deps.linear.comment(
         entry.qaId,
@@ -605,6 +622,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       return false;
     }
     if (parent.state.toLowerCase() !== "needs input") return true;
+    if (onIssue(entry)) return false;
     let children: LinkedIssue[];
     try {
       children = await deps.linear.listChildren(entry.parentId);
@@ -683,6 +701,31 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
 
   /** Every PR merged: QA to Done, and the parent once every part of it is Done. */
   async function finish(entry: PendingMerge): Promise<void> {
+    if (onIssue(entry)) {
+      let current: Awaited<ReturnType<MergeLinear["getIssue"]>>;
+      try {
+        current = await deps.linear.getIssue(entry.parentId);
+      } catch (error) {
+        log(`${entry.parentKey}: could not read it, retrying next tick: ${message(error)}`);
+        return;
+      }
+      if (current.state.toLowerCase() !== "done") {
+        try {
+          await deps.linear.moveTo(entry.parentId, "Done");
+        } catch (error) {
+          log(
+            `${entry.parentKey}: could not move it to Done, retrying next tick: ${message(error)}`,
+          );
+          return;
+        }
+      }
+      drop(entry);
+      delete state.gateFailures[entry.parentId];
+      await deps.save();
+      report.done.push(entry.parentKey);
+      log(`${entry.parentKey}: merged, Done`);
+      return;
+    }
     let children: LinkedIssue[];
     try {
       children = await deps.linear.listChildren(entry.parentId);

@@ -12,6 +12,7 @@ import {
   type RoleMap,
   type RoleName,
 } from "@harnessd/shared";
+import { parseDoneWhen, replaceDoneWhen } from "../linear/parse.ts";
 import type { ProjectRepo } from "../project/loops.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { protectedFiles } from "./merge.ts";
@@ -261,7 +262,200 @@ export function formatPartDescription(
   return lines.join("\n");
 }
 
+/** The line the self brief adds under the part marker (D-110). */
+export const SELF_PLAN_LINE =
+  "Built by harnessd on this issue: one builder, one branch, one PR (D-110).";
+
+/** The header above the issue as filed in a self brief (D-110). */
+export const ISSUE_AS_FILED = "**Issue as filed**";
+
+/** The issue text as filed: after the `**Issue as filed**` line when present, else trimmed. */
+export function originalDescription(description: string): string {
+  const lines = description.split(/\r?\n/);
+  const at = lines.findIndex((line) => line.trim() === ISSUE_AS_FILED);
+  if (at === -1) return description.trim();
+  return lines
+    .slice(at + 1)
+    .join("\n")
+    .trim();
+}
+
+/** True when an issue body carries the held-plan self brief (D-110). */
+export function isSelfDescription(description: string): boolean {
+  return description.includes(SELF_PLAN_LINE);
+}
+
+/**
+ * The body of an issue built on itself (D-110): the part brief above the issue as filed.
+ * The brief is the plan's first part, with the Done-when items this issue covers.
+ */
+export function formatSelfDescription(input: {
+  issue: Pick<Issue, "description">;
+  /** The part as harnessd builds it: role and level are final. */
+  part: PlanPart;
+  /** The Done-when items this issue covers, as text. */
+  doneWhen: readonly string[];
+  /** The resolved grill calls of the part. */
+  calls?: readonly Call[];
+  repos?: readonly ProjectRepo[];
+  /** True when siblings took items: the original's Done when becomes `doneWhen`. */
+  narrow?: boolean;
+}): string {
+  const { part, doneWhen } = input;
+  const decisions = part.decisions ?? [];
+  const partCalls = resolvePartCalls(part, input.calls ?? []);
+  const qa: PartQa = part.qa ?? "repo";
+  const review: PartReview = part.review ?? "yes";
+  const level: AgentLevel = part.level ?? "senior";
+  const repos = input.repos ?? [];
+  const repoName = part.repo ?? repos[0]?.name;
+  const repo = repoName === undefined ? undefined : repos.find((entry) => entry.name === repoName);
+  let original = originalDescription(input.issue.description);
+  if (input.narrow === true && parseDoneWhen(original).length > 0) {
+    original = replaceDoneWhen(original, [...doneWhen]);
+  }
+  const lines = [
+    partMarker(part.role),
+    `${SELF_PLAN_LINE} Role: ${part.role}.`,
+    "",
+    ...(repoName === undefined
+      ? []
+      : [`**Repo**: ${repoName}${repo?.origin === undefined ? "" : ` (${repo.origin})`}`, ""]),
+    "**Goal**",
+    part.goal,
+    "",
+    "**Done when**",
+    ...doneWhen.map((item) => `- [ ] ${item}`),
+    "",
+    "**Files**",
+    ...part.files.map((file) => `- ${file}`),
+    "",
+    ...((part.signatures ?? []).length > 0
+      ? ["**Signatures**", ...(part.signatures ?? []).map((entry) => `- ${entry}`), ""]
+      : []),
+    "**Steps**",
+    ...part.steps.map((step, i) => `${i + 1}. ${step}`),
+    "",
+    ...((part.tests ?? []).length > 0
+      ? ["**Tests first**", ...(part.tests ?? []).map((entry, i) => `${i + 1}. ${entry}`), ""]
+      : []),
+    "**Verify**",
+    ...part.verify.map((check) => `- \`${check.run}\` → ${check.expect}`),
+    "",
+    `**QA**: ${qa}`,
+    `**Review**: ${review}`,
+    `**Level**: ${level}`,
+    "",
+    ...(part.ownerGate === undefined ? [] : [formatOwnerGate(part.ownerGate), ""]),
+    "**Out of scope**",
+    part.outOfScope,
+    "",
+    ...((part.doNotTouch ?? []).length > 0
+      ? ["**Do not touch**", ...(part.doNotTouch ?? []).map((entry) => `- ${entry}`), ""]
+      : []),
+  ];
+  if (decisions.length > 0) {
+    lines.push("**Decisions**");
+    for (const decision of decisions) lines.push(`- ${decision.id}: ${decision.line}`);
+    lines.push("");
+  }
+  if (partCalls.length > 0) {
+    lines.push("**Grill calls**");
+    for (const call of partCalls) lines.push(`- ${call.question} → ${call.answer}`);
+    lines.push("");
+  }
+  lines.push(`**Size**: ${part.size}`, "", "---", "", ISSUE_AS_FILED, "", original);
+  return `${lines.join("\n")}\n`;
+}
+
+/** The body of a sibling issue filed from an extra part of a plan (D-110). */
+export function formatSiblingDescription(parent: Issue, part: PlanPart): string {
+  const items = parent.doneWhen.length === 0 ? [oneLine(part.goal)] : partDoneWhen(parent, part);
+  const lines = [
+    "**Why**",
+    extractSection(parent.description, "Why") || `Split from ${parent.key}.`,
+    "",
+    `Split from [${parent.key}](${parent.url}) by the architect: a separate outcome (D-110). harnessd grills and plans it on its own once it is Ready.`,
+    "",
+    `Outcome: ${oneLine(part.goal)}`,
+    "",
+    "**Done when**",
+    ...items.map((item) => `- [ ] ${item}`),
+    "",
+    "**Spec links**",
+    `- ${parent.key}`,
+    "",
+    `**Size**: ${part.size}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/** True when a child is a harnessd sub-issue of the old split path: marked, and not an issue built on itself. */
+export function isHarnessdPart(child: { description: string }, roles?: RoleMap): boolean {
+  return (
+    readPartMarker(child.description, roles) !== undefined && !isSelfDescription(child.description)
+  );
+}
+
+/** True when an issue groups other issues: it has a child that is not a harnessd part (D-110). */
+export function isEpic(children: readonly { description: string }[], roles?: RoleMap): boolean {
+  return children.some((child) => !isHarnessdPart(child, roles));
+}
+
+/**
+ * The plan part for an issue built on itself (D-110): the role label or build stage role
+ * wins, and a junior part with a protected file rises to senior.
+ */
+export async function selfPart(
+  issue: Issue,
+  part: PlanPart,
+  options: SplitOptions = {},
+): Promise<PlanPart> {
+  const roleLabel = readRoleLabel(issue.labels, options.roles);
+  const role: RoleName = options.roleOverride ?? roleLabel.role ?? part.role;
+  if (
+    options.roleOverride === undefined &&
+    roleLabel.role !== undefined &&
+    roleLabel.role !== part.role
+  ) {
+    const label = roleLabel.label ?? `role:${roleLabel.role}`;
+    options.log?.(`${issue.key}: role label ${label} overrides plan role ${part.role}`);
+  }
+  const atSplit = await plannedLevel({ ...part, role }, options);
+  if (atSplit.protectedFile !== undefined) {
+    options.log?.(`${issue.key}: protected path ${atSplit.protectedFile}, level senior`);
+  }
+  return { ...part, role, level: atSplit.level };
+}
+
+/** The comment the loop posts when an issue is planned to build on itself (D-110). */
+export function formatSelfPlanComment(input: {
+  key: string;
+  part: PlanPart;
+  scope: EffectiveScope;
+  siblings: readonly string[];
+  workingRepo?: string;
+  reason?: string;
+  noLiveQa?: string;
+}): string {
+  const { key, part, scope } = input;
+  const repo = part.repo ?? input.workingRepo;
+  const lines = [
+    `**harnessd plan**: one builder builds ${key} on this issue, on one branch with one PR (D-110).`,
+    "",
+    `- ${part.role} (${part.size})${repo === undefined ? "" : ` on ${repo}`}: ${oneLine(part.goal)}`,
+    `  Files: ${part.files.join(", ") || "(none)"}`,
+    `  Scope: ${formatScopeLine(scope, part.scopeReason)}`,
+    ...(input.siblings.length > 0 ? [`- Siblings in Backlog: ${input.siblings.join(", ")}`] : []),
+    "",
+    ...(input.noLiveQa === undefined ? [] : [input.noLiveQa]),
+    `Reason: ${input.reason?.trim() ? oneLine(input.reason) : "not given"}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
 /** Body of the QA sub-issue, which every part blocks. */
+// D-110: the old split path. Only split records made before D-110 use it. Remove it with them.
 export function formatQaDescription(parent: Issue, parts: readonly LinkedIssue[]): string {
   const keys = parts.map((p) => p.key).join(", ");
   return [
@@ -343,13 +537,26 @@ export function isLiveChild(child: { state: string }): boolean {
   return child.state.toLowerCase() !== "done" && !isCanceledState(child.state);
 }
 
+/** The part's planned level, raised to senior when a junior part lists a protected path. */
+export async function plannedLevel(
+  part: PlanPart,
+  options: SplitOptions,
+): Promise<{ level: AgentLevel; protectedFile?: string }> {
+  const planned: AgentLevel = part.level ?? "senior";
+  if (planned !== "junior") return { level: planned };
+  let protectedPaths = options.protectedPaths ?? [];
+  if (part.repo !== undefined && options.protectedPathsFor !== undefined) {
+    protectedPaths = await options.protectedPathsFor(part.repo);
+  }
+  const file = protectedFiles([...part.files], [...protectedPaths])[0];
+  return file === undefined ? { level: "junior" } : { level: "senior", protectedFile: file };
+}
+
 /**
- * Creates one sub-issue per planned part and one QA sub-issue that every part blocks.
- * Only the children the caller passes as the reuse set are reused, never duplicated. A child
- * that is Done or Canceled is never reused, even when it is in that set. When the parent
- * already has parts, `plan` may be empty: only QA and missing relations are added. The
- * `parts` list is built in plan order, or in the caller's order when there is no plan.
- */
+ * The old split path (D-110): creates one sub-issue per planned part and one QA sub-issue
+ * that every part blocks.
+ * Only split records made before D-110 use it. Remove it with them. */
+// D-110: the old split path. Only split records made before D-110 use it. Remove it with them.
 export async function splitIssue(
   parent: Issue,
   plan: readonly PlanPart[],
@@ -366,20 +573,6 @@ export async function splitIssue(
   }
   const labels = parent.labels.filter(isAreaLabel);
   const created: string[] = [];
-
-  /** The part's planned level, raised to senior when a junior part lists a protected path. */
-  const levelAtSplit = async (
-    part: PlanPart,
-  ): Promise<{ level: AgentLevel; protectedFile?: string }> => {
-    const planned: AgentLevel = part.level ?? "senior";
-    if (planned !== "junior") return { level: planned };
-    let protectedPaths = options.protectedPaths ?? [];
-    if (part.repo !== undefined && options.protectedPathsFor !== undefined) {
-      protectedPaths = await options.protectedPathsFor(part.repo);
-    }
-    const file = protectedFiles([...part.files], [...protectedPaths])[0];
-    return file === undefined ? { level: "junior" } : { level: "senior", protectedFile: file };
-  };
 
   // A valid `role:<name>` label on the parent wins over the plan role for every part of that
   // parent at split (D-101). It never changes a part's level or the protected-path floor.
@@ -398,7 +591,7 @@ export async function splitIssue(
       parts.push(reused);
       continue;
     }
-    const atSplit = await levelAtSplit(part);
+    const atSplit = await plannedLevel(part, options);
     const child = await linear.createSubIssue(parent.id, {
       title: part.title,
       description: formatPartDescription(

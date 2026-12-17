@@ -62,7 +62,12 @@ function isPart(
   metrics: StudioMetrics,
 ): boolean {
   const splits = Object.values(state.splits ?? {});
-  if (splits.some((split) => split.parts.includes(issue.id) || split.qa === issue.id)) return true;
+  if (
+    splits.some(
+      (split) => split.self !== true && (split.parts.includes(issue.id) || split.qa === issue.id),
+    )
+  )
+    return true;
   if (issue.parentKey === undefined) return false;
   const parentId = [...board.values()].find((row) => row.key === issue.parentKey)?.id;
   const ticketKeys = Object.entries(metrics.tickets);
@@ -133,7 +138,14 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
     );
     const part = partId === undefined ? undefined : board.get(partId);
     const partRun = partId === undefined ? undefined : runs.find((run) => run.issueId === partId);
-    const qaRun = split === undefined ? undefined : runs.find((run) => run.issueId === split.qa);
+    const qaId = split?.self === true ? parent.id : split?.qa;
+    const qaRun =
+      qaId === undefined
+        ? undefined
+        : runs.find(
+            (run) =>
+              run.issueId === qaId && (split?.self !== true || kindOf(run.role, roles) === "qa"),
+          );
     const pending = state.merges.flatMap(({ prs }) => prs).find((pr) => pr.partId === partId);
     const head = partId === undefined ? undefined : (heads[partId] ?? pending?.sha);
     const reviewer = partId === undefined ? undefined : state.reviewerHeads?.[partId];
@@ -160,7 +172,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       const shipped =
         partId !== undefined && (state.shipped?.[partId] !== undefined || head !== undefined);
       const partKind = partRun === undefined ? undefined : kindOf(partRun.role, roles);
-      if (partRun && partKind !== "reviewer") {
+      if (partRun && partKind !== "reviewer" && partKind !== "qa") {
         stop = "build";
         agent = partRun.agent;
       } else if (
@@ -180,7 +192,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       }
     }
 
-    const target = stop === "plan" ? parent.id : stop === "qa" ? split?.qa : partId;
+    const target = stop === "plan" ? parent.id : stop === "qa" ? qaId : partId;
     let hold: StudioLane["hold"];
     if (agent === undefined && target !== undefined) {
       const backoff = [target, partId, parent.id]

@@ -140,6 +140,7 @@ const SIZES: readonly Size[] = ["S", "M", "L"];
 /**
  * At most this many parts per issue; more means the issue itself is wrong. A part has no
  * Done-when or file cap: the coordinator decides the split, and size M bounds a part (D-071).
+ * Part 1 builds on the issue; the others become sibling issues (D-110).
  */
 export const MAX_PLAN_PARTS = 6;
 
@@ -1099,7 +1100,7 @@ export function buildPlanPrompt({
   ].join("");
   const splitParts = [
     firstNonUi !== undefined && uiRole !== undefined
-      ? `- When you split by area, the ${firstNonUi.name} part (${sameAreas(firstNonUi.areas, BACKEND_ROLE_AREAS) ? "shared types, API, daemon" : roleDescription(firstNonUi)}) comes first and blocks the ${uiRole.name} part, which builds against the merged contract.`
+      ? `- When you split by area, the ${firstNonUi.name} part (${sameAreas(firstNonUi.areas, BACKEND_ROLE_AREAS) ? "shared types, API, daemon" : roleDescription(firstNonUi)}) comes first, and the ${uiRole.name} part becomes a new issue that builds after it.`
       : "",
     ...nonUiRoles
       .filter((role) => role !== firstNonUi)
@@ -1169,16 +1170,16 @@ export function buildPlanPrompt({
       `Plan the parts of this Linear issue for the ${joinAnd(builders.map(roleTitle)) || "Builder"} agents.`,
       "Rules:",
       roleRule,
-      "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
+      "- One-outcome rule (D-110): plan ONE part by default. harnessd builds the first part on this issue, on one branch with one PR. Return more than one part only for a reason you state: the work will not fit one part of size M, it has independent outcomes, or it needs a second repo. harnessd then files each part after the first as a new Backlog issue. Every part is at most size M (D-071).",
       splitParts || "- When you split by area, order the parts by their roles' file areas.",
       "- A part lists the repo paths it changes.",
-      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" above. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
+      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" above. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos gets one part per repo, the producer repo first; each part after the first becomes a new issue.',
       docsRule,
       "A docs-only ticket stays one part.",
       noWorkRule,
       "- Each part is size S (about 30 minutes) or M (about 2 hours). L is not allowed: split larger work into more parts (D-014).",
       '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. For a split, name why: the work does not fit size M, or it has independent chunks. A plan with no reason is invalid.',
-      "- harnessd adds the QA sub-issue itself; you only choose the QA scope of each part.",
+      "- harnessd runs QA on the issue's own PR; you only choose the QA scope of each part.",
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers above, or their question texts.',
       '- Each part is an exact build plan for a builder that makes no design choices (D-109): "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (every repo-relative path it changes), "signatures" (every exported function, type and constant it adds or changes, with the full signature and its file; [] only when it changes none), "steps" (ordered logic steps, one action each), "tests" (each test to write first: file, test name, the inputs and the expected value or error; [] only for a docs-only part), "verify" (each exact command and what its output must show), "outOfScope" and "doNotTouch" (the files, functions and behaviour it must leave unchanged).',

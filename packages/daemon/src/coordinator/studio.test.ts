@@ -162,6 +162,56 @@ test("a harness hold carries its optional reset, and triage carries its own back
   assert.equal(deriveStudio(input).lanes[0]?.stop, "build");
 });
 
+test("a self issue shows a build lane while its builder runs (D-110)", () => {
+  const state = emptyLoopState();
+  state.splits = { self: { key: "self", parts: ["self"], self: true, at } };
+  const input: StudioSignals = {
+    state,
+    issues: [issue("self", "In Progress")],
+    metrics: { tickets: {} },
+    runs: [{ issueId: "self", issueKey: "self", agent: "builder", role: "backend", startedAt: at }],
+    heads: {},
+    now: new Date(at),
+  };
+  const lane = deriveStudio(input).lanes[0];
+  assert.equal(lane?.key, "self");
+  assert.equal(lane?.stop, "build");
+  assert.equal(lane?.agent, "builder");
+});
+
+test("a self issue In Review with a QA run has stop qa (D-110)", () => {
+  const state = emptyLoopState();
+  state.splits = { self: { key: "self", parts: ["self"], self: true, at } };
+  const input: StudioSignals = {
+    state,
+    issues: [issue("self", "In Review")],
+    metrics: { tickets: {} },
+    runs: [{ issueId: "self", issueKey: "self", agent: "tester", role: "qa", startedAt: at }],
+    heads: {},
+    now: new Date(at),
+  };
+  const lane = deriveStudio(input).lanes[0];
+  assert.equal(lane?.stop, "qa");
+  assert.equal(lane?.agent, "tester");
+});
+
+test("a self issue In Review with a reviewer run has stop review (D-110)", () => {
+  const state = emptyLoopState();
+  state.splits = { self: { key: "self", parts: ["self"], self: true, at } };
+  const input: StudioSignals = {
+    state,
+    issues: [issue("self", "In Review")],
+    metrics: { tickets: {} },
+    runs: [
+      { issueId: "self", issueKey: "self", agent: "reviewer", role: "reviewer", startedAt: at },
+    ],
+    heads: {},
+    now: new Date(at),
+  };
+  const lane = deriveStudio(input).lanes[0];
+  assert.equal(lane?.stop, "review");
+});
+
 test("a Done parent leaves In flight, and Merged today keeps its merges", () => {
   const input = fixture("Done", "Done");
   assert.deepEqual(deriveStudio(input).lanes, []);

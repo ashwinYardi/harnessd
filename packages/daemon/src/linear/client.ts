@@ -566,6 +566,20 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     }
   }
 
+  /** Records that two issues are related (Linear relation type "related", D-110). */
+  async createRelatedRelation(issueId: string, relatedId: string): Promise<void> {
+    const data: { issueRelationCreate: { success: boolean } } = await this.request(
+      RELATION_CREATE_MUTATION,
+      { input: { issueId, relatedIssueId: relatedId, type: "related" } },
+    );
+    if (!data.issueRelationCreate?.success) {
+      throw new LinearError(
+        "graphql",
+        `Linear did not relate ${issueId} to ${relatedId} as related.`,
+      );
+    }
+  }
+
   /** Reads one issue by key ("MET-12") or UUID. */
   async getIssue(keyOrId: string): Promise<Issue> {
     return (await this.readIssue(keyOrId)).issue;

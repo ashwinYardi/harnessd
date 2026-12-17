@@ -120,6 +120,9 @@ export const NEXT_STEP = {
     `Move ${partKey} to In Review and ${parentKey} to In Progress to retry.`,
   qa: (qaKey: string, parentKey: string) =>
     `Fix or answer, then move ${qaKey} to Ready and ${parentKey} to In Progress.`,
+  /** A QA stop on an issue built on itself (D-110). */
+  issueQa: (key: string) =>
+    `Fix or answer, then move ${key} to In Review to run QA again, or to Ready to build again.`,
   plan: "Edit the ticket's Done when or brief, then move it to Ready.",
   roleLabel: (key: string) => `Fix the role label on ${key} and move it to Ready`,
   answer: "Answer the question in the chat, then move it to Ready.",

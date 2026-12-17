@@ -32,15 +32,15 @@ Config merges in this order: global → Project → repo → agent (schema and m
 
 ## The team
 - **Coordinator**: always on. Pulls Ready issues, watches budgets, keeps the board honest, and makes the review decision, triage, babysit, merge gate and chat (D-109).
-- **Architect**: grills each issue against the spec and decisions, and writes each part's build plan (D-109). It only escalates when needed (see D-011). Plans each issue as one backend or frontend sub-issue by default, and splits it only for a stated reason (D-071). A QA sub-issue depends on the parts. A config with no architect agent runs grill and plan on the coordinator.
+- **Architect**: grills each issue against the spec and decisions, and writes each part's build plan (D-109). It only escalates when needed (see D-011). Plans each issue as one part that the issue itself carries, and files each extra outcome as a sibling issue in Backlog (D-110). A config with no architect agent runs grill and plan on the coordinator.
 - **Backend, Frontend, Reviewer, QA**: persistent agents with a name, avatar, role and their own instructions. The reviewer defaults to Codex with `gpt-6.2-sol`. The other agents default to Claude Code. Harnesses are swappable per agent (D-060).
 
 ## Autonomy loop
 1. The coordinator takes the top Ready issue in Linear's manual order, with priority as tie-break.
 2. It checks the issue for ambiguity. It resolves what it can from the spec, decisions, code and vault, and records the call as a comment and a decision note (contract: docs/COORDINATOR.md).
 3. Escalation happens only when the "worth asking" test passes (D-011). Then the issue moves to **Needs input**, one message posts to the coordinator chat, Slack gets one too when a webhook is set, and the loop moves on to the next issue (D-095).
-4. It plans the parts. A ticket is one part by default, because the ticket already is the planned breakdown. The architect splits only for a reason it states, for example work that will not fit one part of size M, or independent chunks. A split puts backend before frontend. Each part has a fixed brief, a build plan (files, signatures, steps, tests first, verify commands and Do not touch), and its own Done when (D-049, D-071, D-109). Then it assigns and runs each part in its own git worktree and branch. Parts of a split issue run one after another; a part starts only after the one before it is merged (split, dispatch and state file: docs/LOOP.md).
-5. A PR opens and CI runs. For each shipped part in **In Review**, the reviewer reads the diff and relevant code at the PR head in a read-only checkout and posts its verdict. QA then verifies behavior against the "Done when" checklist (D-060).
+4. It plans the issue as one part, with a fixed brief and a build plan (files, signatures, steps, tests first, verify commands and Do not touch) (D-049, D-109). One builder builds the issue in its own git worktree and branch, with one PR. An issue with more than one outcome keeps the first; each other outcome becomes a sibling issue in Backlog. An issue with child issues is an epic: it only groups, and the loop never builds it (D-110).
+5. A PR opens and CI runs. For each issue in **In Review**, the reviewer reads the diff and relevant code at the PR head in a read-only checkout and posts its verdict. QA then verifies, as a stage on the same PR, behavior against the "Done when" checklist (D-060).
 6. Auto-merge happens when the gate passes (D-013). Otherwise the PR is sent back once, then escalated.
 7. Issue → Done, then one line in the coordinator chat, and Slack when a webhook is set (D-095). Repeat.
 
@@ -53,8 +53,8 @@ A PR auto-merges when **all** of these hold: CI is green, the reviewer approves 
 - One agent run at a time in a Project by default (`limits.max_concurrent`, configurable up to 3). An agent may hold any number of runs at once (D-108).
 - `limits.max_runs` (default 4) caps all agent runs in the daemon, and `limits.max_projects` (default 2) caps the Projects building at once (D-092). Both are global-only keys. All limits hold together.
 - Harness holds are global: a usage limit in one Project holds that harness for every Project (D-034, D-092).
-- The Ready column is a queue: at most `limits.max_parents` split parents hold a slot (default 1, D-108). Grill and plan hold no slot. A parent in Needs input or blocked by an overlap holds no slot (D-108).
-- QA sends the parts back while the failing case count drops. It escalates to Needs input on a stall or after four failed rounds (D-108).
+- The Ready column is a queue: at most `limits.max_parents` issues in flight hold a slot (default 1, D-108). Grill and plan hold no slot. A parent in Needs input or blocked by an overlap holds no slot (D-108).
+- QA sends the issue back while the failing case count drops. It escalates to Needs input on a stall or after four failed rounds (D-108).
 - A global kill switch: `harnessd pause`, plus a UI button.
 
 ## Visibility

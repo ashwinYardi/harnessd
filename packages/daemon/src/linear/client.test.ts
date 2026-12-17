@@ -648,6 +648,20 @@ test("createBlocksRelation fails when Linear reports no success", async () => {
   await assert.rejects(linear.createBlocksRelation("a", "b"), { code: "graphql" });
 });
 
+test("createRelatedRelation posts a related relation", async () => {
+  const { linear, sent } = client([{ body: { data: { issueRelationCreate: { success: true } } } }]);
+  await linear.createRelatedRelation("issue-1", "issue-2");
+  assert.match(sent[0]?.query ?? "", /mutation IssueRelationCreate\(/);
+  assert.deepEqual(sent[0]?.variables, {
+    input: { issueId: "issue-1", relatedIssueId: "issue-2", type: "related" },
+  });
+});
+
+test("createRelatedRelation fails when Linear reports no success", async () => {
+  const { linear } = client([{ body: { data: { issueRelationCreate: { success: false } } } }]);
+  await assert.rejects(linear.createRelatedRelation("a", "b"), { code: "graphql" });
+});
+
 test("getIssue reads one issue by key", async () => {
   const { linear, sent } = client([{ fixture: "issue" }]);
   const issue = await linear.getIssue("MET-12");

@@ -920,3 +920,89 @@ test("a QA none entry with no qa label still merges (D-084)", async () => {
   await advanceMerges(state, t.d);
   assert.deepEqual(t.merged, [7]);
 });
+
+/** Turns a deps() merge entry into one issue that is its own part and QA (D-110). */
+function stageEntry(state: LoopState) {
+  const entry = state.merges[0];
+  assert.ok(entry);
+  const pr = entry.prs[0];
+  assert.ok(pr);
+  const same = "same";
+  entry.qaId = same;
+  entry.qaKey = "MET-53";
+  entry.parentId = same;
+  entry.parentKey = "MET-53";
+  entry.parentUrl = "https://linear.test/MET-53";
+  pr.partId = same;
+  pr.partKey = "MET-53";
+  state.reviewerHeads = {
+    [same]: {
+      sha: "sha7",
+      verdict: "approved",
+      findings: [],
+      at: "2026-11-19T10:00:00.000Z",
+    },
+  };
+  return entry;
+}
+
+test("a stage entry that merges moves the issue to Done, posts one merge comment and no every-part comment (D-110)", async () => {
+  const state = emptyLoopState();
+  const t = deps({}, state);
+  stageEntry(state);
+  let current = "In Progress";
+  t.d.linear.moveTo = async (id, to) => {
+    t.moves.push([id, to]);
+    if (id === "same") current = to;
+  };
+  t.d.linear.getIssue = async () =>
+    ({
+      id: "same",
+      key: "MET-53",
+      title: "P",
+      description: "",
+      priority: 3,
+      state: current,
+      labels: [],
+      size: undefined,
+      doneWhen: [],
+      url: "https://linear.test/MET-53",
+      blockedBy: [],
+    }) as never;
+  const comments: string[] = [];
+  t.d.linear.comment = async (_id, body) => {
+    comments.push(body);
+    return "c";
+  };
+  const report = await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, [7]);
+  assert.equal(current, "Done");
+  assert.deepEqual(report.done, ["MET-53"]);
+  assert.equal(comments.length, 1);
+  assert.ok(!comments.some((body) => body.includes("every part is merged")));
+  assert.equal(state.merges.length, 0);
+});
+
+test("a stage entry whose head moved is dropped and moves nothing to Ready (D-110)", async () => {
+  const state = emptyLoopState();
+  const t = deps({ headRefOid: "sha8" }, state);
+  stageEntry(state);
+  await advanceMerges(state, t.d);
+  assert.equal(state.merges.length, 0);
+  assert.deepEqual(t.moves, []);
+});
+
+test("a stage entry babysit send-back moves the issue to Ready and posts no QA comment (D-110)", async () => {
+  const state = emptyLoopState();
+  const t = deps({ mergeable: "CONFLICTING" }, state);
+  stageEntry(state);
+  const comments: string[] = [];
+  t.d.linear.comment = async (_id, body) => {
+    comments.push(body);
+    return "c";
+  };
+  await advanceMerges(state, t.d);
+  assert.deepEqual(t.moves, [["same", "Ready"]]);
+  assert.equal(comments.length, 1);
+  assert.ok(!comments.some((body) => body.includes("no gate failure counts")));
+});
