@@ -649,8 +649,8 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
       setDetail(next);
     },
   };
-  // The team view and the board fill the pane; a view change closes it.
-  const panedView = route.view === "team" || route.view === "board";
+  // The team view, the board and Settings fill the pane; a view change closes it.
+  const panedView = route.view === "team" || route.view === "board" || route.view === "settings";
   // A view change asks first when the pane holds an unsaved edit (MET-396): a "no" puts the
   // address back on the last paned view, so the sheet and its edit stay.
   const lastPaned = useRef(location.hash);

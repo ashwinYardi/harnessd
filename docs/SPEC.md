@@ -74,3 +74,6 @@ macOS first, then Linux, then Windows via WSL.
 
 ## Bootstrap
 Developer bot builds v0.1 by hand. From the first working loop on, harnessd builds harnessd.
+
+## Decision index (docs/decisions/)
+D-111 A Harnesses card shows its maker's logo in colour on a logo tile — accepted 2026-12-17 — docs/decisions/D-111-colour-logo-tiles.md

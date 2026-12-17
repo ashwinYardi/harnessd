@@ -38,6 +38,8 @@ import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
 import { selectedProject } from "../../lib/projects.ts";
 import { agentKind, type RoleRow, roleMap } from "../../lib/roles.ts";
+import { hrefFor } from "../../lib/route.ts";
+import { ROUTES } from "../../routes.tsx";
 import {
   type OpencodeModels,
   readOpencodeModels,
@@ -407,6 +409,20 @@ export function Team() {
         void save();
       }}
     >
+      <p className="mb-3 text-muted-foreground text-xs">
+        Harness installs and sign-in live in{" "}
+        <a
+          className="rounded-sm text-foreground underline underline-offset-4 outline-ring focus-visible:outline-2"
+          data-slot="team-harnesses-link"
+          href={hrefFor(
+            { view: "settings", page: "harnesses", scope: "global" },
+            ROUTES,
+            selectedProject(),
+          )}
+        >
+          Global → Harnesses
+        </a>
+      </p>
       <Card className="shadow-[var(--shadow-1)]">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[40rem] table-fixed border-collapse text-sm">

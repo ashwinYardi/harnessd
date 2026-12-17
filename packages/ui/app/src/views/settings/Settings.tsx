@@ -260,6 +260,9 @@ export function Settings({
     onPick: pick,
     page,
     scope,
+    projects: names,
+    selected: projects?.selected,
+    repo,
     setPageCommands,
     shell: status,
     shellSource: taskSource,
@@ -281,6 +284,10 @@ interface FrameProps {
   onPick: (scope: SettingsScope) => void;
   page: SettingsPage;
   scope: SettingsScope;
+  /** The Project view's switcher: every Project, the selected one, and the legacy repo name. */
+  projects: readonly string[];
+  selected: string | undefined;
+  repo: string;
   setPageCommands: (commands: readonly ViewCommand[]) => void;
   /** The daemon's checks (GET /api/status, a global route) and task source. */
   shell: ShellContext["status"];
@@ -319,6 +326,9 @@ function Frame({
   onPick,
   page,
   scope,
+  projects,
+  selected,
+  repo,
   setPageCommands,
   shell,
   checks,
@@ -353,9 +363,20 @@ function Frame({
   return (
     <section aria-label="Settings" className="flex min-h-0 flex-1 overflow-hidden">
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl px-6 pt-6 pb-8 max-md:px-4 max-md:pt-4">
-          <div className="mb-6 max-md:mb-3">
-            <ScopePicker onChange={onPick} options={options} value={scope} />
+        <div
+          className={cn(
+            "mx-auto px-6 pt-6 pb-8 max-md:px-4 max-md:pt-4",
+            page === "harnesses" ? "max-w-5xl" : "max-w-3xl",
+          )}
+        >
+          <div className={cn("mb-6 max-md:mb-3", page === "harnesses" && "mb-4")}>
+            <ScopePicker
+              onChange={onPick}
+              projects={projects}
+              repo={repo}
+              selected={selected}
+              value={scope}
+            />
           </div>
           <nav
             aria-label="Settings pages"

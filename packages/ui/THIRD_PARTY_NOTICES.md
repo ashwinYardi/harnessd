@@ -7,7 +7,7 @@ The web UI uses these works. Each is made for reuse, and each license is below.
 | shadcn/ui (https://ui.shadcn.com) | The primitives in `app/src/components/ui/` and `cn()` in `app/src/lib/cn.ts`, from the base-nova registry, with harnessd's changes | MIT |
 | Base UI (`@base-ui/react`) | The accessible behaviour under those primitives | MIT |
 | Lucide (`lucide-react`) | Interface icons | ISC; some icons MIT (Feather) |
-| Simple Icons (`simple-icons`) | The GitHub, Linear, Slack, Claude, OpenAI, OpenCode and Git logos | CC0-1.0; the Git logo is CC BY 3.0 |
+| Simple Icons (`simple-icons`) | The GitHub, Linear, Slack, Claude, OpenAI, OpenCode, Cursor, Google and Git logos and their brand colours | CC0-1.0; the Git logo is CC BY 3.0 |
 | Bricolage Grotesque | The display face, self-hosted in `app/src/fonts/`; outlines converted to paths for logo direction C in `assets/brand/directions/` | SIL Open Font License 1.1 |
 | Schibsted Grotesk | The body face, self-hosted in `app/src/fonts/` | SIL Open Font License 1.1 |
 | IBM Plex Mono | The data face, self-hosted in `app/src/fonts/` | SIL Open Font License 1.1 |
@@ -98,11 +98,11 @@ Icons that Lucide takes from Feather are under the MIT License, Copyright (c) 20
 
 ## Simple Icons
 
-The SVG paths are dedicated to the public domain under CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/). GitHub, Linear, Claude and OpenCode come from `simple-icons` 16, imported one by one. Slack and OpenAI are not in version 16; their paths are copied unchanged from `simple-icons` 15.22.0 into `app/src/lib/service-paths.ts`.
+The SVG paths and brand hex colours are dedicated to the public domain under CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/). GitHub, Linear, Claude, OpenCode, Cursor and Google come from `simple-icons` 16, imported one by one. Slack and OpenAI are not in version 16; their paths are copied unchanged from `simple-icons` 15.22.0 into `app/src/lib/service-paths.ts`. The brand hex colours come from Simple Icons too, under the same licence; the Slack and OpenAI hex values come from 15.22.0.
 
 The Git logo is by Jason Long, under CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/). Source: https://git-scm.com/community/logos.
 
-The logos are trademarks of their owners. harnessd shows each one only to name that service, in one color, as each brand's guidelines allow. Using a logo does not mean the owner endorses harnessd.
+The logos are trademarks of their owners. harnessd shows each one only to name that service. Inline logos are one color; the Settings → Harnesses logo tile shows the maker's colour on a neutral tile (D-111). Using a logo does not mean the owner endorses harnessd.
 
 ## DiceBear
 

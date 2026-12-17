@@ -6,6 +6,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { HARNESSES } from "@harnessd/shared";
+import { harnessService, hexLuminance, logoFill, SERVICES, TILE_LUMINANCE } from "./services.ts";
 
 const css = readFileSync(new URL("../index.css", import.meta.url), "utf8");
 
@@ -196,6 +198,29 @@ test("the active row's lamp bar keeps 3:1 against the rail and raised fill in bo
     for (const surface of ["rail", "rail-raised"]) {
       const ratio = contrast(bar, luminance(...resolve(decls, surface)));
       assert.ok(ratio >= 3, `${name} ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+// D-111: a Harnesses logo tile is --raised, and its mark uses the brand hex when that hex
+// has 3:1 against the tile in the theme, else --fg.
+test("TILE_LUMINANCE matches --raised, and every harness logo fill keeps 3:1 on it", () => {
+  const expected = { light: TILE_LUMINANCE.light, dark: TILE_LUMINANCE.dark };
+  for (const { name, decls } of THEMES) {
+    const raised = luminance(...oklch(decls, "raised"));
+    const tile = expected[name as keyof typeof expected];
+    assert.ok(
+      Math.abs(raised - tile) <= 0.002,
+      `${name}: --raised luminance ${raised.toFixed(4)} matches TILE_LUMINANCE ${tile}`,
+    );
+    for (const harness of HARNESSES) {
+      const service = harnessService(harness);
+      if (service === undefined) continue;
+      const s = SERVICES[service];
+      const fill =
+        logoFill(s.hex, tile) === "brand" ? hexLuminance(s.hex) : luminance(...oklch(decls, "fg"));
+      const ratio = contrast(fill, raised);
+      assert.ok(ratio >= 3, `${name} ${harness}: ${ratio.toFixed(2)}:1`);
     }
   }
 });

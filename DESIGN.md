@@ -134,7 +134,7 @@ The shadcn names the primitives read point at these tokens: `--background` → `
 `--destructive` → `--cue-fill`, `--sidebar` → `--rail`;
 success, warning and error read `--go`, `--hold` and `--cue`.
 
-- **Service logos**: GitHub, Linear, Slack, Claude, OpenAI, OpenCode and git, in the current text color. Never in an accent or state color, so the state colors keep their meaning.
+- **Service logos**: GitHub, Linear, Slack, Claude, OpenAI, OpenCode, Cursor, Google and git. Inline logos stay in the current text color. The logo tile on a Settings → Harnesses card shows the maker's logo in its brand hex when that hex keeps 3:1 on the `--raised` tile, else `--fg` (D-111). State never depends on the logo color.
 
 Text contrast, computed from the Studio oklch values (WCAG 2.1, sRGB compositing; `lib/tokens.test.ts` checks the first five rows in both themes):
 
@@ -238,7 +238,7 @@ panels, board columns and the detail pane, 999 px on pills, counts and avatars.
 
 - **Button** (CVA): default (primary), outline, secondary, ghost, ghost-muted, destructive, warning-outline, link. Sizes default 32 px, sm 28 px, xs 24 px, icon 32 px. Press scales to 0.97.
 - **Pause control:** always in the sidebar footer. Outline with a pause icon while running; primary "Resume" while paused. The click changes the header and the label at once (optimistic). The daemon's answer confirms it. A failure rolls back and shows an error toast. Never a confirmation.
-- **Service logo** (`components/service-logo.tsx`): a 16 px Simple Icons mark in `currentColor`, before the service's name on Harnesses and Connections cards; 14 px before the harness id in the agent list and the Team table. The text label is always there, so the logo is `aria-hidden`; `named` gives it its own accessible name where no text sits next to it. Port and skills show text only. In the agent list and the Team table, a harness with no mark keeps an empty 14 px slot, so every name starts at one edge.
+- **Service logo** (`components/service-logo.tsx`): a 16 px Simple Icons mark in `currentColor`, before the service's name on Connections cards; 14 px before the harness id in the agent list and the Team table. The text label is always there, so the logo is `aria-hidden`; `named` gives it its own accessible name where no text sits next to it. Port and skills show text only. A harness with no mark keeps an empty 14 px slot, so every name starts at one edge. `HarnessLogoTile` is the 40 px `--raised` tile on a Harnesses card with a 24 px brand or text-color mark; Grok Build shows a lucide terminal glyph (D-111).
 - **Command palette:** Cmd+K or Ctrl+K, or Commands in the sidebar. It lists every action: pause or resume, each view, run the checks again, read the board again, load the log again, and the three themes. Up, Down, Home, End, Enter, Esc.
 - **Toasts:** bottom right, at most four, 5 s. Every async result gets one: pause, resume, check again. A Copy button is the one exception: its label reads "Copied" for 1.5 s, and a toast shows only when the copy fails.
 - **Live updates:** they apply in place. The row under the pointer or focus keeps its place, and its contents update. Only the log holds new lines while scrolled up, and offers Jump to latest. A pinned run that ended says Ended until release. On the Board, the cards above a pinned card also keep their contents until release, so a card that grows cannot push it down. A card above it that turns Blocked or Needs input also keeps its slot, and goes to Needs you at release. The pinned row moves to its true place when both the pointer and focus leave it (`lib/pin.ts`, `hooks/usePin.ts`, `lib/log.ts`).
@@ -280,6 +280,6 @@ Each item is met where it says. Check it again on every UI change.
 - Don't add gradient text, glass, backdrop blur, coloured glow, emoji or eyebrow labels. Illustration must be original and have a job: identity, an empty state or a moment of delight (D-072).
 - Don't hold a whole view or count held updates. Live updates apply in place. The row under the pointer or focus keeps its place, and its contents update. Only the log holds new lines while scrolled up, and offers Jump to latest.
 - Don't add a modal or a confirmation to pause; it is the kill switch and must act at once.
-- Do put a service's logo next to its name, in one color.
+- Do put a service's logo next to its name; inline logos are one color.
 - Don't copy another product's name, logo, copy or screenshots into the UI or its docs (AGENTS.md, "What goes in this public repo").
-- Don't color a service logo, and don't use a logo without its name.
+- Don't color an inline service logo, and don't use a logo without its name. The Harnesses card's logo tile is the one colour exception (D-111).

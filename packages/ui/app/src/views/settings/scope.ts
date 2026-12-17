@@ -10,6 +10,45 @@ export type SettingsScope =
   /** The legacy loop's only scope below Global: its repo holds the task source. */
   | { kind: "repo"; name: string };
 
+/** Settings' two views (MET-1093): Global holds daemon-wide pages; Project holds a Project's. */
+export type SettingsView = "global" | "project";
+
+/** The view a scope belongs to: Global, or the Project view (a Project or the legacy repo). */
+export function scopeView(scope: SettingsScope): SettingsView {
+  return scope.kind === "global" ? "global" : "project";
+}
+
+/** The Project view's switcher: Projects in name order, or the repo alone in the legacy loop. */
+export function projectChoices(
+  projects: readonly string[],
+  repo: string,
+): { options: SettingsScope[]; disabled: boolean } {
+  if (projects.length === 0) {
+    return { options: [{ kind: "repo", name: repo }], disabled: true };
+  }
+  return {
+    options: [...projects].sort().map((name) => ({ kind: "project" as const, name })),
+    disabled: false,
+  };
+}
+
+/**
+ * The scope a view segment lands on: Global, or the selected Project when it exists, else
+ * the first Project in name order, else the legacy repo.
+ */
+export function viewTarget(
+  view: SettingsView,
+  projects: readonly string[],
+  selected: string | undefined,
+  repo: string,
+): SettingsScope {
+  if (view === "global") return { kind: "global" };
+  if (selected !== undefined && projects.includes(selected)) {
+    return { kind: "project", name: selected };
+  }
+  return projectChoices(projects, repo).options[0] ?? { kind: "repo", name: repo };
+}
+
 /** The pages a scope shows, in sub-nav order. A page outside them is hidden, not disabled. */
 export function scopePages(scope: SettingsScope): readonly SettingsPage[] {
   return scope.kind === "global" ? ["harnesses", "connections"] : ["connections", "team"];
