@@ -75,6 +75,11 @@ export function readPartMarker(description: string, roles?: RoleMap): PartMarker
   return { id: n === undefined ? role : `${role}-${n}`, role };
 }
 
+/** The role name a part marker line names, even when config has no such role (D-110). */
+export function readPartMarkerRole(description: string): string | undefined {
+  return MARKER.exec(description)?.[1];
+}
+
 /** Marker ids for a plan: the first part of a role is `<role>`, later ones `<role>-2`, ... */
 export function partIds(parts: readonly PlanPart[]): string[] {
   const seen = new Map<RoleName, number>();

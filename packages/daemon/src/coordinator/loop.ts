@@ -193,6 +193,7 @@ import {
   partIds,
   readPartLevel,
   readPartMarker,
+  readPartMarkerRole,
   readPartRepo,
   resolvePartCalls,
   type SplitOptions,
@@ -2667,6 +2668,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (s.partPlans === undefined) return false;
       let dropped = false;
       for (const [id, record] of Object.entries(s.partPlans)) {
+        // A self issue keeps its stored plan when its split record is gone, so a Ready tick can
+        // rebuild the record from the plan (D-110).
+        if (record.parentId === id) continue;
         const parts = s.splits?.[record.parentId]?.parts;
         if (parts === undefined || !parts.includes(id)) {
           delete s.partPlans[id];
@@ -4619,6 +4623,35 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       PART_MARKER_PREFIX,
       options.questions === undefined ? undefined : OWNER_GATE_HEADING,
     );
+    // D-110: a Ready self issue keeps its stored plan when its split record was dropped, for
+    // example after a Canceled move. Rebuild the record and dispatch it; without a stored plan
+    // leave the body unchanged and move it to Needs input.
+    for (const issue of candidates) {
+      if (s.splits?.[issue.id] !== undefined) continue;
+      if (!isSelfDescription(issue.description)) continue;
+      if (readPartMarker(issue.description, config.roles) === undefined) continue;
+      const stored = s.partPlans?.[issue.id];
+      if (stored === undefined) {
+        const moved = await safely(`move ${issue.key} to Needs input`, () =>
+          toNeedsInput(issue, {
+            reason: "The self issue has no stored plan",
+            next: NEXT_STEP.plan,
+          }),
+        );
+        if (moved) log(`${issue.key}: no stored plan for the self issue, moved to Needs input`);
+        continue;
+      }
+      const files = [...new Set(stored.plan.files.map(repoPath).filter((file) => file !== ""))];
+      s.splits ??= {};
+      s.splits[issue.id] = {
+        key: issue.key,
+        parts: [issue.id],
+        self: true,
+        files,
+        at: clock.now().toISOString(),
+      };
+      await save();
+    }
     const { ids: admitted, parents: holders, waits } = await admitParents(s);
     for (const issue of candidates) {
       if (pausedNow) break;
@@ -5541,6 +5574,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         self: true,
         files,
         at,
+        ...(plan.reason === undefined ? {} : { reason: plan.reason }),
         ...(plan.parts.length > 1
           ? {
               siblings: [],
@@ -5584,7 +5618,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       repos: projectRepos,
       narrow: (record.siblings ?? []).length > 0,
     });
-    await linear.updateDescription(issue.id, description);
 
     const now = clock.now().toISOString();
     const scope = await scopeOf(
@@ -5594,6 +5627,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const warning =
       scope.qa === "repo" ? noLiveQaWarning(config.qa, s.qaLiveWarned, now) : undefined;
     const siblings = record.siblings ?? [];
+    const reason = plan?.reason ?? record.reason;
     await linear.comment(
       issue.id,
       formatSelfPlanComment({
@@ -5602,7 +5636,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         scope,
         siblings,
         ...(projectRepos[0] === undefined ? {} : { workingRepo: projectRepos[0].name }),
-        ...(plan?.reason === undefined ? {} : { reason: plan.reason }),
+        ...(reason === undefined ? {} : { reason }),
         ...(warning === undefined ? {} : { noLiveQa: warning.line }),
       }),
     );
@@ -5610,6 +5644,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       s.qaLiveWarned = warning.warnedAt;
       await save();
     }
+    await linear.updateDescription(issue.id, description);
     recordStudioStop(issue.id, "build");
     clearSwitch(issue.id);
     report.split.push(issue.key);
@@ -5639,16 +5674,49 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       record.siblings.push(created.key);
       record.pendingSiblings?.shift();
       if ((record.pendingSiblings ?? []).length === 0) delete record.pendingSiblings;
-      await save();
-      log(`${issue.key}: filed sibling ${created.key} in Backlog`);
       const relate = linear.createRelatedRelation;
       if (relate !== undefined) {
-        await safely(`relate ${created.key} to ${issue.key}`, () =>
+        record.pendingRelations ??= [];
+        record.pendingRelations.push({ id: created.id, key: created.key });
+      }
+      await save();
+      log(`${issue.key}: filed sibling ${created.key} in Backlog`);
+      if (relate !== undefined) {
+        const related = await safely(`relate ${created.key} to ${issue.key}`, () =>
           relate.call(linear, issue.id, created.id),
         );
+        if (related) {
+          record.pendingRelations = (record.pendingRelations ?? []).filter(
+            (entry) => entry.id !== created.id,
+          );
+          if (record.pendingRelations.length === 0) delete record.pendingRelations;
+          await save();
+        }
       }
     }
     return true;
+  }
+
+  /** Retries the sibling related relations a failed call left in loop state (D-110). */
+  async function retryPendingRelations(s: LoopState): Promise<void> {
+    if (s.splits === undefined) return;
+    const relate = linear.createRelatedRelation;
+    if (relate === undefined) return;
+    let changed = false;
+    for (const [ownerId, record] of Object.entries(s.splits)) {
+      if (record.pendingRelations === undefined) continue;
+      const remaining: Array<{ id: string; key: string }> = [];
+      for (const entry of record.pendingRelations) {
+        const related = await safely(`relate ${entry.key} to ${record.key}`, () =>
+          relate.call(linear, ownerId, entry.id),
+        );
+        if (!related) remaining.push(entry);
+      }
+      if (remaining.length === 0) delete record.pendingRelations;
+      else record.pendingRelations = remaining;
+      changed = true;
+    }
+    if (changed) await save();
   }
 
   /** True when a parent in this state no longer holds a max_parents slot (MET-174, MET-209). */
@@ -5956,8 +6024,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** Epics already logged, by issue id (D-110). */
   const epicsLogged = new Set<string>();
+  /** Self issues already logged for a part marker role that config lacks (D-110). */
+  const missingRoleLogged = new Set<string>();
 
   async function splitReady(report: TickReport, waits: Set<string>): Promise<void> {
+    const isEpicSkipped = (issue: Issue, children: readonly LinkedIssue[]): boolean => {
+      if (!isEpic(children, config.roles)) return false;
+      if (!epicsLogged.has(issue.id)) {
+        epicsLogged.add(issue.id);
+        log(
+          `${issue.key} is an epic: it has child issues that are not harnessd parts, so the loop does not grill or build it`,
+        );
+      }
+      return true;
+    };
     // A permanent outside error pauses intake: no new parent is split until it ends (D-068).
     const pause = state?.triage?.intakePause;
     if (pause !== undefined) {
@@ -5997,19 +6077,25 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           log(`${issue.key}: could not read the children, retrying next tick: ${message(error)}`);
           continue;
         }
-        if (isEpic(children, config.roles)) {
-          if (!epicsLogged.has(issue.id)) {
-            epicsLogged.add(issue.id);
-            log(
-              `${issue.key} is an epic: it has child issues that are not harnessd parts, so the loop does not grill or build it`,
-            );
-          }
-          continue;
-        }
+        if (isEpicSkipped(issue, children)) continue;
         work.push({ issue, grill: true, children });
         continue;
       }
       if (record.self === true) {
+        const role = readPartMarkerRole(issue.description);
+        if (role !== undefined && config.roles[role] === undefined) {
+          const moved = await safely(`move ${issue.key} to Needs input`, () =>
+            toNeedsInput(issue, {
+              reason: `Role ${role} is not in config`,
+              next: NEXT_STEP.plan,
+            }),
+          );
+          if (moved && !missingRoleLogged.has(issue.id)) {
+            missingRoleLogged.add(issue.id);
+            log(`${issue.key}: role ${role} is not in config; moved to Needs input`);
+          }
+          continue;
+        }
         work.push({ issue, grill: false });
         continue;
       }
@@ -6057,6 +6143,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         await save();
       }
+      if (isEpicSkipped(issue, children)) continue;
       work.push({ issue, grill: true, children });
     }
     if (pausedNow) return;
@@ -6533,6 +6620,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
     await closeMergedParents(s);
     const terminalParents = await repairSplits(s);
+    await retryPendingRelations(s);
     await repairWorkflowPins(s);
     // The idle watchdog runs after the split cleanup, so it reads only parents still in flight
     // and a run or state change this tick resets the marker before it can post (D-095).

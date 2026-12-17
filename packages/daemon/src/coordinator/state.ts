@@ -318,6 +318,10 @@ export interface SplitRecord {
   siblings?: string[];
   /** Sibling issues still to file, in plan order (D-110). */
   pendingSiblings?: Array<{ title: string; description: string }>;
+  /** Sibling related relations still to create, by sibling id and key (D-110). */
+  pendingRelations?: Array<{ id: string; key: string }>;
+  /** Why the plan is one part or splits, for the plan comment on a retry (D-110). */
+  reason?: string;
   at: string;
 }
 
@@ -1141,6 +1145,19 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
               : undefined,
           )
         : undefined;
+    const pendingRelations =
+      Array.isArray(s.pendingRelations) && s.pendingRelations.length > 0
+        ? s.pendingRelations.map((entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { id?: unknown }).id === "string" &&
+            (entry as { id: string }).id !== "" &&
+            typeof (entry as { key?: unknown }).key === "string" &&
+            (entry as { key: string }).key !== ""
+              ? { id: (entry as { id: string }).id, key: (entry as { key: string }).key }
+              : undefined,
+          )
+        : undefined;
     out[id] = {
       key: s.key,
       parts: s.parts,
@@ -1155,6 +1172,10 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
       ...(pendingSiblings?.every((entry) => entry !== undefined)
         ? { pendingSiblings: pendingSiblings as Array<{ title: string; description: string }> }
         : {}),
+      ...(pendingRelations?.every((entry) => entry !== undefined)
+        ? { pendingRelations: pendingRelations as Array<{ id: string; key: string }> }
+        : {}),
+      ...(typeof s.reason === "string" && s.reason !== "" ? { reason: s.reason } : {}),
       at: s.at,
     };
   }

@@ -1319,7 +1319,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         // A failed move leaves no card and escalates nothing; the next tick asks again.
         const answer = {
           reason: `${o.part.key} needs an owner decision (${e.trigger}): ${e.question}`,
-          next: NEXT_STEP.answer,
+          next: stage ? NEXT_STEP.issueQa(parent.key) : NEXT_STEP.answer,
         };
         const qaMoved =
           stage ||
@@ -1345,7 +1345,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             trigger: e.trigger,
             options: [...e.options],
             recommendation: e.recommendation,
-            movedIssueIds: [parent.id, qaIssue.id],
+            movedIssueIds: stage ? [] : [parent.id, qaIssue.id],
           },
         );
       }
