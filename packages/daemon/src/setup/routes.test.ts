@@ -33,6 +33,7 @@ import {
   type SendServerEvent,
 } from "../server/events.ts";
 import type { ExecResult } from "../status/detect.ts";
+import { GROK_LOGIN_ARGS } from "../status/grok.ts";
 import type { Check } from "../status/status.ts";
 import {
   CODEX_MODELS_TIMEOUT_MS,
@@ -181,6 +182,21 @@ function nextFrame(
     );
     stop = bus.subscribe(lastEventId, send);
   });
+}
+
+/** Records every job frame published on the bus while the test runs. */
+function recordJobs(bus: EventBus): { jobs: JobView[]; stop: () => void } {
+  const jobs: JobView[] = [];
+  let stop: (() => void) | undefined;
+  const send: SendServerEvent = Object.assign(
+    (event: ServerEvent): boolean => {
+      if (event.type === "job") jobs.push(structuredClone(event.data as JobView));
+      return true;
+    },
+    { onDrain: () => () => {}, close: () => {} },
+  );
+  stop = bus.subscribe(undefined, send);
+  return { jobs, stop: () => stop?.() };
 }
 
 /** A sink that reports backpressure on its first frame and now reports when it is dropped. */
@@ -3704,7 +3720,7 @@ test("Antigravity Settings shows status and gives a terminal command for typed s
     assert.match(job.manual ?? "", /login --no-browser$/);
     assert.deepEqual(calls, [
       {
-        argv: ["/opt/bin/agy", "login", "--no-browser"],
+        argv: ["/opt/bin/agy", "login"],
         home: join(s.globalDir, "antigravity-home"),
       },
     ]);
@@ -3715,6 +3731,307 @@ test("Antigravity Settings shows status and gives a terminal command for typed s
       harnesses.find((card) => card.id === "antigravity")?.checks.map((check) => check.state),
       ["ok", "fail"],
     );
+  } finally {
+    await s.close();
+  }
+});
+
+test("each harness's sign-in route runs its fixed argv and ends ok, then failed after the end", async () => {
+  const table = [
+    {
+      id: "claude-code",
+      bin: "/opt/bin/claude",
+      env: "HARNESSD_CLAUDE_BIN",
+      args: ["auth", "login"],
+    },
+    { id: "codex", bin: "/opt/bin/codex", env: "HARNESSD_CODEX_BIN", args: ["login"] },
+    { id: "antigravity", bin: "/opt/bin/agy", env: "HARNESSD_AGY_BIN", args: ["login"] },
+    { id: "grok", bin: "/opt/bin/grok", env: "HARNESSD_GROK_BIN", args: [...GROK_LOGIN_ARGS] },
+  ];
+  const env: NodeJS.ProcessEnv = Object.fromEntries(table.map((row) => [row.env, row.bin]));
+  const bins = new Set(table.map((row) => row.bin));
+  const calls: Array<{ argv: string[]; env?: NodeJS.ProcessEnv }> = [];
+  const pending: Array<(code: number) => void> = [];
+  const s = await serve({
+    env,
+    isExecutable: async (p) => bins.has(p),
+    runner: (cmd, args, _onLine, childEnv) => {
+      calls.push({
+        argv: [cmd, ...args],
+        ...(childEnv === undefined ? {} : { env: childEnv }),
+      });
+      return new Promise<number>((resolve) => {
+        pending.push(resolve);
+      });
+    },
+  });
+  try {
+    const recorded = recordJobs(s.bus);
+    for (const row of table) {
+      calls.length = 0;
+      const res = await s.post(`/api/harnesses/${row.id}/signin`, {});
+      assert.equal(res.status, 200, row.id);
+      const running = (await res.json()) as JobView;
+      assert.equal(running.state, "running", row.id);
+      assert.deepEqual(
+        calls.map((call) => call.argv),
+        [[row.bin, ...row.args]],
+        row.id,
+      );
+      const ok = nextFrame(
+        s.bus,
+        (frame) =>
+          frame.type === "job" &&
+          (frame.data as JobView).harness === row.id &&
+          (frame.data as JobView).state === "ok",
+      );
+      pending.shift()?.(0);
+      const okFrame = (await ok).event.data as JobView;
+      assert.equal(okFrame.exitCode, 0, row.id);
+
+      // The next POST is accepted: the ended job no longer holds the busy lock.
+      const second = await s.post(`/api/harnesses/${row.id}/signin`, {});
+      assert.equal(second.status, 200, row.id);
+      assert.equal(((await second.json()) as JobView).state, "running", row.id);
+      assert.equal(calls.length, 2, row.id);
+      const failed = nextFrame(
+        s.bus,
+        (frame) =>
+          frame.type === "job" &&
+          (frame.data as JobView).harness === row.id &&
+          (frame.data as JobView).state === "failed",
+      );
+      pending.shift()?.(1);
+      const failedFrame = (await failed).event.data as JobView;
+      assert.equal(failedFrame.exitCode, 1, row.id);
+
+      const frames = recorded.jobs.filter((job) => job.harness === row.id);
+      assert.deepEqual(
+        frames.map((job) => [job.state, job.exitCode]),
+        [
+          ["running", undefined],
+          ["ok", 0],
+          ["running", undefined],
+          ["failed", 1],
+        ],
+        row.id,
+      );
+    }
+    recorded.stop();
+  } finally {
+    await s.close();
+  }
+});
+
+test("install and update jobs emit one ended frame with exitCode", async () => {
+  for (const action of ["install", "update"] as const) {
+    let run = 0;
+    const s = await serve({
+      env: { HARNESSD_GROK_BIN: "/opt/bin/grok" },
+      isExecutable: async (p) => p === "/opt/bin/grok",
+      runner: async (_cmd, _args, onLine) => {
+        run += 1;
+        if (run === 1) {
+          if (action === "update") onLine("Already up to date (1.0.112)");
+          return 0;
+        }
+        return 1;
+      },
+    });
+    try {
+      const recorded = recordJobs(s.bus);
+      const firstRes = await s.post(`/api/harnesses/grok/${action}`, {});
+      assert.equal(firstRes.status, 200);
+      const firstJob = (await firstRes.json()) as JobView;
+      for (let i = 0; i < 200; i++) {
+        if (recorded.jobs.some((job) => job.id === firstJob.id && job.state !== "running")) break;
+        await settle();
+      }
+      const okFrames = recorded.jobs.filter(
+        (job) => job.id === firstJob.id && job.state !== "running",
+      );
+      assert.equal(okFrames.length, 1, action);
+      assert.equal(okFrames[0]?.state, "ok", action);
+      assert.equal(okFrames[0]?.exitCode, 0, action);
+      if (action === "update") {
+        assert.ok(
+          okFrames[0]?.lines.includes("Already up to date (1.0.112)"),
+          okFrames[0]?.lines.join("\n"),
+        );
+      }
+
+      const secondRes = await s.post(`/api/harnesses/grok/${action}`, {});
+      assert.equal(secondRes.status, 200, action);
+      const secondJob = (await secondRes.json()) as JobView;
+      for (let i = 0; i < 200; i++) {
+        if (recorded.jobs.some((job) => job.id === secondJob.id && job.state !== "running")) {
+          break;
+        }
+        await settle();
+      }
+      const failedFrames = recorded.jobs.filter(
+        (job) => job.id === secondJob.id && job.state !== "running",
+      );
+      assert.equal(failedFrames.length, 1, action);
+      assert.equal(failedFrames[0]?.state, "failed", action);
+      assert.equal(failedFrames[0]?.exitCode, 1, action);
+      recorded.stop();
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test("spawnRunner runs a fake CLI with stdin closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-spawn-runner-"));
+  roots.push(root);
+  const okBin = join(root, "login-ok");
+  await writeFile(
+    okBin,
+    [
+      "#!/bin/sh",
+      'echo "Open https://example.test/device and enter code ABCD-WXYZ"',
+      "read x",
+      'echo "stdin:$?"',
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const okLines: string[] = [];
+  assert.equal(await spawnRunner(okBin, [], (line) => okLines.push(line)), 0);
+  assert.ok(okLines.includes("Open https://example.test/device and enter code ABCD-WXYZ"));
+  assert.ok(okLines.includes("stdin:1"), okLines.join("\n"));
+
+  const failBin = join(root, "login-fail");
+  await writeFile(failBin, ["#!/bin/sh", 'echo "error: login failed"', "exit 1", ""].join("\n"), {
+    mode: 0o755,
+  });
+  const failLines: string[] = [];
+  assert.equal(await spawnRunner(failBin, [], (line) => failLines.push(line)), 1);
+  assert.deepEqual(failLines, ["error: login failed"]);
+});
+
+test("Antigravity sign-in with a fake agy through spawnRunner reads its prompt and env", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-fake-agy-"));
+  roots.push(root);
+  const okBin = join(root, "agy");
+  await writeFile(
+    okBin,
+    [
+      "#!/bin/sh",
+      'echo "argv:$*"',
+      'echo "home:$HOME"',
+      'echo "Open https://example.test/device and enter code ABCD-WXYZ"',
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const s = await serve({
+    runner: spawnRunner,
+    env: { HARNESSD_AGY_BIN: okBin },
+    isExecutable: async (p) => p === okBin,
+  });
+  try {
+    const finished = nextFrame(
+      s.bus,
+      (frame) =>
+        frame.type === "job" &&
+        (frame.data as JobView).harness === "antigravity" &&
+        (frame.data as JobView).state === "ok",
+    );
+    const res = await s.post("/api/harnesses/antigravity/signin", {});
+    assert.equal(res.status, 200);
+    const job = (await finished).event.data as JobView;
+    assert.equal(job.url, "https://example.test/device");
+    assert.ok(job.lines.includes("argv:login"), job.lines.join("\n"));
+    assert.ok(
+      job.lines.every((line) => !line.startsWith("argv:") || !line.includes("--no-browser")),
+      job.lines.join("\n"),
+    );
+    assert.ok(
+      job.lines.some((line) => line.startsWith("home:") && line.endsWith("antigravity-home")),
+      job.lines.join("\n"),
+    );
+  } finally {
+    await s.close();
+  }
+
+  const failRoot = await mkdtemp(join(tmpdir(), "harnessd-fake-agy-fail-"));
+  roots.push(failRoot);
+  const failBin = join(failRoot, "agy");
+  await writeFile(failBin, ["#!/bin/sh", 'echo "error: login failed"', "exit 1", ""].join("\n"), {
+    mode: 0o755,
+  });
+  const failing = await serve({
+    runner: spawnRunner,
+    env: { HARNESSD_AGY_BIN: failBin },
+    isExecutable: async (p) => p === failBin,
+  });
+  try {
+    const failed = nextFrame(
+      failing.bus,
+      (frame) =>
+        frame.type === "job" &&
+        (frame.data as JobView).harness === "antigravity" &&
+        (frame.data as JobView).state === "failed",
+    );
+    assert.equal((await failing.post("/api/harnesses/antigravity/signin", {})).status, 200);
+    const job = (await failed).event.data as JobView;
+    assert.equal(job.lines.at(-1), "error: login failed");
+    assert.match(job.manual ?? "", /login --no-browser$/);
+  } finally {
+    await failing.close();
+  }
+});
+
+test("Grok sign-in with a fake grok through spawnRunner reads the device prompt and ends ok", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-fake-grok-"));
+  roots.push(root);
+  const bin = join(root, "grok");
+  await writeFile(
+    bin,
+    [
+      "#!/bin/sh",
+      'echo "Open https://example.test/device"',
+      'echo "Enter code: ABCD-WXYZ"',
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const s = await serve({
+    runner: spawnRunner,
+    env: { HARNESSD_GROK_BIN: bin },
+    isExecutable: async (p) => p === bin,
+  });
+  try {
+    const recorded = recordJobs(s.bus);
+    const finished = nextFrame(
+      s.bus,
+      (frame) =>
+        frame.type === "job" &&
+        (frame.data as JobView).harness === "grok" &&
+        (frame.data as JobView).state === "ok",
+    );
+    assert.equal((await s.post("/api/harnesses/grok/signin", {})).status, 200);
+    const job = (await finished).event.data as JobView;
+    assert.equal(job.state, "ok");
+    assert.equal(job.exitCode, 0);
+    const running = recorded.jobs.find(
+      (frame) =>
+        frame.harness === "grok" &&
+        frame.state === "running" &&
+        frame.url !== undefined &&
+        frame.code !== undefined,
+    );
+    assert.ok(running, JSON.stringify(recorded.jobs));
+    assert.equal(running.url, "https://example.test/device");
+    assert.equal(running.code, "ABCD-WXYZ");
+    assert.equal(job.url, "https://example.test/device");
+    assert.equal(job.code, "ABCD-WXYZ");
+    recorded.stop();
   } finally {
     await s.close();
   }

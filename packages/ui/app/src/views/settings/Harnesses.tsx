@@ -47,7 +47,14 @@ import { selectedProject } from "../../lib/projects.ts";
 import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
 import { harnessSummary } from "../../lib/setup.ts";
-import { copyText, jobStream, type LoginLink, signinPanel } from "../../lib/signin.ts";
+import {
+  copyText,
+  jobStream,
+  type LoginLink,
+  mergeDaemonJobs,
+  mergeJob,
+  signinPanel,
+} from "../../lib/signin.ts";
 import { ROUTES } from "../../routes.tsx";
 import {
   endHarnessHold,
@@ -210,24 +217,44 @@ function RecheckButton({
   );
 }
 
-/** The login link and device code while a sign-in runs, or the one command to run by hand. */
+/** A failed sign-in's error and retry, the login link and code while it runs, or the one command. */
 function SigninSteps({
   link,
   code,
   manual,
+  error,
+  onSignin,
   onRecheck,
   busy,
 }: {
   link: LoginLink | undefined;
   code: string | undefined;
   manual: string | undefined;
+  error: string | undefined;
+  onSignin: (() => void) | undefined;
   onRecheck: () => void;
   /** True while this card's recheck or the page reload runs (R1). */
   busy: boolean;
 }) {
-  if (!link && !code && !manual) return null;
+  if (!link && !code && !manual && !error) return null;
   return (
     <div className="grid gap-2 pt-1" data-slot="signin-steps">
+      {error && (
+        <p
+          className="rounded-lg bg-error-surface px-3 py-2 text-destructive-foreground text-xs"
+          role="alert"
+        >
+          {error}
+        </p>
+      )}
+      {error && onSignin && (
+        <div>
+          <Button disabled={busy} onClick={onSignin} size="sm" variant="outline">
+            <LogInIcon aria-hidden="true" />
+            Sign in again
+          </Button>
+        </div>
+      )}
       {link && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <a
@@ -253,7 +280,7 @@ function SigninSteps({
       {manual && (
         <>
           <p className="text-muted-foreground text-xs">
-            Run this in a terminal, then press Recheck.
+            If the CLI asks you to type a code or key, run this in a terminal, then press Recheck.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <CopyField label="the command" text={manual} wrap />
@@ -270,22 +297,26 @@ function SigninPrompt({
   job,
   signedIn,
   onRecheck,
+  onSignin,
   busy,
 }: {
   card: HarnessCard;
   job: Job | null;
   signedIn: boolean;
   onRecheck: () => void;
+  onSignin: () => void;
   busy: boolean;
 }) {
-  const { link, code, fallback } = signinPanel(job, signedIn);
+  const { link, code, fallback, error } = signinPanel(job, signedIn);
   return (
     <SigninSteps
       busy={busy}
       code={code}
+      error={error}
       link={link}
       manual={fallback ? card.commands.signin : undefined}
       onRecheck={onRecheck}
+      onSignin={onSignin}
     />
   );
 }
@@ -499,9 +530,11 @@ function OpencodeProviderList({
                       <SigninSteps
                         busy={busy}
                         code={row.code}
+                        error={undefined}
                         link={row.link}
                         manual={row.manual}
                         onRecheck={onRecheck}
+                        onSignin={undefined}
                       />
                     </>
                   )}
@@ -912,7 +945,10 @@ function HarnessCardView({
               action === "install"
                 ? !s.found && !manualInstall
                 : action === "signin"
-                  ? s.found && !s.signedIn && !perProvider
+                  ? s.found &&
+                    !s.signedIn &&
+                    !perProvider &&
+                    !(job?.action === "signin" && job.state === "failed")
                   : s.found;
             if (!show) return null;
             const Icon =
@@ -955,6 +991,7 @@ function HarnessCardView({
               card={card}
               job={job}
               onRecheck={onRecheck}
+              onSignin={() => onAction("signin")}
               signedIn={s.signedIn}
             />
           )}
@@ -1024,8 +1061,8 @@ export function Harnesses({
       const { harnesses } = await readHarnesses();
       setCards({ status: "ready", data: harnesses });
       // The stream's job events stay fresher than the response's snapshot of them, so the
-      // local jobs win here (MET-41).
-      setJobs((j) => ({ ...jobsFromHarnesses(harnesses), ...j }));
+      // local jobs win here (MET-41), except a finished daemon job over a local running copy.
+      setJobs((j) => mergeDaemonJobs(jobsFromHarnesses(harnesses), j));
       if (harnesses.some((h) => h.id === "opencode")) await loadProviders();
     } catch (e) {
       setCards((c) => (c.status === "ready" ? c : { status: "error", error: message(e) }));
@@ -1290,7 +1327,7 @@ export function Harnesses({
   useEffect(() => {
     void load();
     const onJob = jobStream({
-      show: (job) => setJobs((j) => ({ ...j, [jobKey(job)]: job })),
+      show: (job) => setJobs((j) => ({ ...j, [jobKey(job)]: mergeJob(j[jobKey(job)], job) })),
       ended: (job) =>
         toast.add(
           job.state === "ok"
@@ -1342,8 +1379,8 @@ export function Harnesses({
   async function act(card: HarnessCard, action: HarnessAction) {
     try {
       const job = await runHarnessAction(card.id, action);
-      stream.current?.started(job);
-      setJobs((j) => ({ ...j, [card.id]: job }));
+      const shown = stream.current?.started(job) ?? job;
+      setJobs((j) => ({ ...j, [jobKey(shown)]: mergeJob(j[jobKey(shown)], shown) }));
     } catch (e) {
       toast.add({
         type: "error",
@@ -1356,8 +1393,8 @@ export function Harnesses({
   async function signinProvider(provider: string) {
     try {
       const job = await signinOpencodeProvider(provider);
-      stream.current?.started(job);
-      setJobs((j) => ({ ...j, [jobKey(job)]: job }));
+      const shown = stream.current?.started(job) ?? job;
+      setJobs((j) => ({ ...j, [jobKey(shown)]: mergeJob(j[jobKey(shown)], shown) }));
     } catch (e) {
       toast.add({ type: "error", title: "Sign in did not start", description: message(e) });
     }

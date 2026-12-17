@@ -1095,6 +1095,74 @@ test("a registered read that fails is retried with the refill", async () => {
   client.close();
 });
 
+test("through the setup read: a finished daemon job wins over a local running copy during the refill", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const daemonJob = { ...job("g1", "ok"), harness: "grok", action: "update" } as Job;
+  const harnessReads: Array<(res: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input) === "/api/harnesses") {
+      return new Promise<Response>((resolve) => harnessReads.push(resolve));
+    }
+    return { ok: true, status: 200, json: async () => ({}) } as Response;
+  }) as typeof fetch;
+  try {
+    const client = connectEvents({ fetch: server.fetch, timers, refetch: () => Promise.resolve() });
+    let jobs: Record<string, Job> = {
+      grok: { ...job("g1", "running"), harness: "grok", action: "update" } as Job,
+    };
+    registerHarnessRefill(
+      client,
+      () => jobs,
+      (_harnesses, reconcileJobs) => {
+        jobs = reconcileJobs(jobs);
+      },
+    );
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const body = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    body.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    for (let i = 0; i < 10 && harnessReads.length === 0; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(harnessReads.length, 1, "the refill's harness read is pending");
+    // The local job moves to a new object after the refill captured `before`, while the
+    // harness read is still open: only then is job !== before[key] true for this entry.
+    jobs = {
+      grok: { ...job("g1", "running"), harness: "grok", action: "update" } as Job,
+    };
+    harnessReads.shift()?.({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        harnesses: [
+          {
+            id: "grok",
+            name: "Grok",
+            required: false,
+            bin: null,
+            checks: [],
+            commands: { install: "", update: "grok update", signin: "grok login" },
+            job: daemonJob,
+          },
+        ],
+      }),
+    } as Response);
+    await statuses.next((s) => s.fresh);
+    assert.equal(
+      jobs.grok?.state,
+      "ok",
+      "the finished daemon job wins over the local running copy",
+    );
+    client.close();
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("through the setup read: a job that finished during a gap shows done after the snapshot-required refill", async () => {
   const server = fakeFetch();
   const timers = fakeTimers();

@@ -225,9 +225,11 @@ ctl shim first on PATH (D-077)".
 
 ## Antigravity
 
-Install `agy` and sign in from **Settings → Harnesses → Antigravity**. Sign-in and runs
-share the CLI home under the harnessd data directory. Google account sign-in uses the
-owner's plan through the CLI. To use Gemini API billing, set `GEMINI_API_KEY` in the daemon
+Install `agy` and sign in from **Settings → Harnesses → Antigravity**. Settings runs
+`agy login`, which opens the CLI's own browser flow; when the CLI needs a typed code, the
+card shows the terminal command `agy login --no-browser` to copy. Sign-in and runs share
+the CLI home under the harnessd data directory. Google account sign-in uses the owner's
+plan through the CLI. To use Gemini API billing, set `GEMINI_API_KEY` in the daemon
 environment. Select Antigravity for a builder, QA teammate, or a coordinator chat, or put it
 in a teammate's explicit fallback chain. The version check warns below 1.5.32.
 
