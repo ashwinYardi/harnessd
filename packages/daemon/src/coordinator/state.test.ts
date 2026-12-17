@@ -689,6 +689,46 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
   });
 });
 
+test("a self split record round-trips siblings and pendingSiblings, and malformed ones lose only that field", () => {
+  const self = {
+    key: "MET-40",
+    parts: ["id-40"],
+    files: ["src/a.ts"],
+    at: "t",
+    self: true,
+    siblings: ["MET-41", "MET-42"],
+    pendingSiblings: [{ title: "Docs", description: "Split from MET-40" }],
+  };
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      splits: {
+        "id-40": self,
+        "id-41": { ...self, parts: ["other"] },
+        "id-42": {
+          ...self,
+          parts: ["id-42"],
+          pendingSiblings: [
+            { title: "", description: "x" },
+            { title: "ok", description: 7 },
+          ],
+        },
+        "id-43": { key: "MET-43", parts: ["id-43"], at: "t" },
+      },
+    }),
+  );
+  assert.deepEqual(parsed.splits?.["id-40"], self);
+  assert.equal(parsed.splits?.["id-41"], undefined, "a self record must name only itself");
+  assert.deepEqual(parsed.splits?.["id-42"]?.pendingSiblings, undefined);
+  assert.deepEqual(parsed.splits?.["id-42"]?.siblings, ["MET-41", "MET-42"]);
+  assert.equal(parsed.splits?.["id-42"]?.self, true, "other fields stay");
+  assert.deepEqual(parsed.splits?.["id-43"], {
+    key: "MET-43",
+    parts: ["id-43"],
+    at: "t",
+  });
+});
+
 test("reviewerHeads is optional, keeps a valid entry and drops a malformed one (MET-224)", async () => {
   assert.equal(parseLoopState('{"inFlight":[]}').reviewerHeads, undefined, "old files still load");
   const finding = {

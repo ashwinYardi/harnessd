@@ -2,20 +2,31 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Issue, type LinkedIssue, resolveRoles } from "@harnessd/shared";
 import type { CreateSubIssueInput } from "../linear/client.ts";
+import { parseDoneWhen, parseSize } from "../linear/parse.ts";
 import { checkPlan, type PlanPart } from "./plan.ts";
+import { briefFiles } from "./scope.ts";
 import {
   extractSection,
   formatPartDescription,
+  formatSelfDescription,
+  formatSelfPlanComment,
+  formatSiblingDescription,
   formatSplitComment,
+  ISSUE_AS_FILED,
+  isEpic,
+  isSelfDescription,
   NO_LIVE_QA_NOTE,
   noLiveQaWarning,
+  originalDescription,
   partIds,
   partMarker,
   qaSize,
   readPartLevel,
   readPartMarker,
   readPartRepo,
+  SELF_PLAN_LINE,
   type SplitLinear,
+  selfPart,
   splitIssue,
 } from "./split.ts";
 
@@ -852,4 +863,156 @@ test("formatPartDescription writes Signatures, Tests first and Do not touch in p
   assert.doesNotMatch(old, /\*\*Signatures\*\*/);
   assert.doesNotMatch(old, /\*\*Tests first\*\*/);
   assert.doesNotMatch(old, /\*\*Do not touch\*\*/);
+});
+
+test("formatSelfDescription writes the brief above the issue as filed", () => {
+  const part: PlanPart = {
+    ...(plan[0] as PlanPart),
+    signatures: ["export function avatar(id: string): string in src/api.ts"],
+    tests: ["src/api.test.ts: avatar: returns the field"],
+    doNotTouch: ["src/other.ts"],
+  };
+  const out = formatSelfDescription({
+    issue: parent,
+    part,
+    doneWhen: ["Avatars show"],
+  });
+  assert.equal(out.split("\n")[0], "harnessd part: backend");
+  assert.ok(out.includes(SELF_PLAN_LINE));
+  assert.deepEqual(readPartMarker(out)?.role, "backend");
+  assert.equal(readPartLevel(out), "senior");
+  assert.deepEqual(
+    parseDoneWhen(out).map((item) => item.text),
+    ["Avatars show"],
+  );
+  assert.equal(parseSize(out), "S");
+  assert.deepEqual(briefFiles(out), part.files);
+  assert.equal(out.split(ISSUE_AS_FILED)[1]?.trim(), originalDescription(parent.description));
+  assert.ok(out.endsWith("\n"));
+});
+
+test("formatSelfDescription on its own output keeps one brief block", () => {
+  const first = formatSelfDescription({
+    issue: parent,
+    part: plan[0] as PlanPart,
+    doneWhen: ["Avatars show"],
+  });
+  const issue = { ...parent, description: first };
+  const second = formatSelfDescription({
+    issue,
+    part: { ...(plan[0] as PlanPart), goal: "Change it." },
+    doneWhen: ["Avatars show"],
+  });
+  assert.equal(originalDescription(second), originalDescription(parent.description));
+});
+
+test("formatSelfDescription narrows the original Done when only when asked", () => {
+  const wide: Issue = {
+    ...parent,
+    description:
+      "## Why\nPeople tell agents apart.\n\n**Done when**\n- [ ] A\n- [ ] B\n- [ ] C\n\n**Size**: M",
+  };
+  const narrow = formatSelfDescription({
+    issue: wide,
+    part: plan[0] as PlanPart,
+    doneWhen: ["A"],
+    narrow: true,
+  });
+  assert.deepEqual(
+    parseDoneWhen(originalDescription(narrow)).map((item) => item.text),
+    ["A"],
+  );
+  const full = formatSelfDescription({
+    issue: wide,
+    part: plan[0] as PlanPart,
+    doneWhen: ["A"],
+    narrow: false,
+  });
+  assert.deepEqual(
+    parseDoneWhen(originalDescription(full)).map((item) => item.text),
+    ["A", "B", "C"],
+  );
+});
+
+test("isSelfDescription and isEpic", () => {
+  const self = formatSelfDescription({
+    issue: parent,
+    part: plan[0] as PlanPart,
+    doneWhen: ["Avatars show"],
+  });
+  assert.equal(isSelfDescription(self), true);
+  assert.equal(
+    isSelfDescription(formatPartDescription(parent, plan[0] as PlanPart, "backend")),
+    false,
+  );
+  assert.equal(isEpic([], undefined), false);
+  assert.equal(
+    isEpic([{ description: formatPartDescription(parent, plan[0] as PlanPart, "backend") }]),
+    false,
+  );
+  assert.equal(isEpic([{ description: "**Why**\nx" }]), true);
+  assert.equal(isEpic([{ description: self }]), true);
+});
+
+test("formatSiblingDescription writes a sibling issue with no part marker", () => {
+  const part = plan[0] as PlanPart;
+  const out = formatSiblingDescription(parent, part);
+  assert.equal(readPartMarker(out), undefined);
+  assert.ok(out.includes("Split from [MET-40]("));
+  assert.deepEqual(
+    parseDoneWhen(out).map((item) => item.text),
+    ["Avatars show"],
+  );
+  assert.equal(parseSize(out), part.size);
+});
+
+test("selfPart applies a role label override and the protected path floor", async () => {
+  const logs: string[] = [];
+  const override = await selfPart({ ...parent, labels: ["role:frontend"] }, plan[0] as PlanPart, {
+    roles: resolveRoles(),
+    log: (line) => logs.push(line),
+  });
+  assert.equal(override.role, "frontend");
+  assert.ok(
+    logs.some((line) => line.includes("role label role:frontend overrides plan role backend")),
+  );
+  const logs2: string[] = [];
+  const raised = await selfPart(
+    parent,
+    { ...(plan[0] as PlanPart), level: "junior", files: ["packages/daemon/src/auth.ts"] },
+    {
+      protectedPaths: ["**/auth.ts"],
+      log: (line) => logs2.push(line),
+    },
+  );
+  assert.equal(raised.level, "senior");
+  assert.ok(logs2.some((line) => line.includes("protected path")));
+});
+
+test("formatSelfPlanComment writes the siblings line only when siblings exist", () => {
+  const part = plan[0] as PlanPart;
+  const scope = {
+    review: "yes" as const,
+    qa: "repo" as const,
+    planReview: "yes" as const,
+    planQa: "repo" as const,
+    notes: [],
+  };
+  const withSiblings = formatSelfPlanComment({
+    key: parent.key,
+    part,
+    scope,
+    siblings: ["MET-9"],
+    reason: "R",
+  });
+  assert.ok(withSiblings.includes("- Siblings in Backlog: MET-9"));
+  assert.ok(withSiblings.endsWith("Reason: R\n"));
+  const alone = formatSelfPlanComment({
+    key: parent.key,
+    part,
+    scope,
+    siblings: [],
+    reason: "R",
+  });
+  assert.ok(!alone.includes("Siblings in Backlog"));
 });

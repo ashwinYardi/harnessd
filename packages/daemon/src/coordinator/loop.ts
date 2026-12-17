@@ -178,9 +178,14 @@ import {
 import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatPartDescription,
+  formatSelfDescription,
+  formatSelfPlanComment,
+  formatSiblingDescription,
   formatSplitComment,
   isCanceledState,
+  isEpic,
   isLiveChild,
+  isSelfDescription,
   isWorkPart,
   noLiveQaWarning,
   PART_MARKER_PREFIX,
@@ -188,8 +193,12 @@ import {
   partIds,
   readPartLevel,
   readPartMarker,
+  readPartMarkerRole,
   readPartRepo,
+  resolvePartCalls,
+  type SplitOptions,
   type SubIssueRole,
+  selfPart,
   splitIssue,
 } from "./split.ts";
 import {
@@ -208,6 +217,7 @@ import {
   reviewPassed,
   type SelfUpdateRecord,
   type SelfUpdateTrigger,
+  type SplitRecord,
 } from "./state.ts";
 import { deriveStudio, type StudioRun } from "./studio.ts";
 import { createTickRead, type TickIssue, type TickRead } from "./tick-read.ts";
@@ -225,6 +235,7 @@ export type LoopLinear = Pick<
   | "createSubIssue"
   | "createIssue"
   | "createBlocksRelation"
+  | "createRelatedRelation"
   | "moveTo"
   | "comment"
   | "getIssue"
@@ -454,6 +465,11 @@ export interface CoordinatorLoopOptions {
   };
   studioBoard?: () => Promise<BoardSnapshot>;
   onStudio?: () => Promise<unknown>;
+  /**
+   * Test seam: a new grill splits into sub-issues as before D-110. Production never sets it.
+   * It goes with the old split path (D-110).
+   */
+  legacySplit?: boolean;
   /**
    * The Needs input question feed (MET-315, D-074). When set, the three D-011 escalations
    * that carry a question also append a question item to the coordinator chat, and each
@@ -1553,6 +1569,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     return undefined;
   }
+
+  /** The split record that owns a run issue: its own for an issue built on itself (D-110), else its Linear parent's. */
+  function ownerIdOf(issue: { id: string; parentId?: string | undefined }): string | undefined {
+    return state?.splits?.[issue.id]?.self === true ? issue.id : issue.parentId;
+  }
+
+  /** True for a QA run on an issue built on itself: QA as a stage (D-110). */
+  function isStageQa(s: LoopState, entry: Pick<InFlightRun, "issueId" | "role">): boolean {
+    return kindOf(entry.role, config.roles) === "qa" && s.splits?.[entry.issueId]?.self === true;
+  }
   /** The global hold store's record once loaded (D-092). Unset: loop.json `limits` holds them. */
   let globalHolds: Holds | undefined;
   let ready: Promise<LoopState> | undefined;
@@ -2326,7 +2352,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let changed = false;
     for (const entry of [...s.inFlight]) {
       if (live.has(entry.issueId)) continue;
-      if (entry.pausedAt !== undefined && kindOf(entry.role, config.roles) !== "reviewer") {
+      const stageQa = isStageQa(s, entry);
+      if (
+        entry.pausedAt !== undefined &&
+        kindOf(entry.role, config.roles) !== "reviewer" &&
+        !stageQa
+      ) {
         if (s.pendingRequeue?.[entry.issueId] !== undefined) {
           // A pause stamped a finishing run whose Ready intent was already saved. Keep the
           // worktree, but leave the Ready move to the guarded retry, so a human move made
@@ -2345,11 +2376,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           force: ["qa", "reviewer"].includes(kindOf(entry.role, config.roles) ?? ""),
         });
       }
-      if (kindOf(entry.role, config.roles) === "reviewer") {
-        // The part stays In Review: the next tick starts the review again (MET-224).
+      if (kindOf(entry.role, config.roles) === "reviewer" || stageQa) {
+        // The part stays In Review: the next tick starts the review or stage QA again (MET-224, D-110).
         s.inFlight = s.inFlight.filter((e) => e !== entry);
         changed = true;
-        log(`${entry.issueKey}: interrupted review dropped`);
+        log(
+          stageQa
+            ? `${entry.issueKey}: interrupted QA dropped, it runs again`
+            : `${entry.issueKey}: interrupted review dropped`,
+        );
         continue;
       }
       if (s.pendingRequeue?.[entry.issueId] !== undefined) {
@@ -2633,6 +2668,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (s.partPlans === undefined) return false;
       let dropped = false;
       for (const [id, record] of Object.entries(s.partPlans)) {
+        // A self issue keeps its stored plan when its split record is gone, so a Ready tick can
+        // rebuild the record from the plan (D-110).
+        if (record.parentId === id) continue;
         const parts = s.splits?.[record.parentId]?.parts;
         if (parts === undefined || !parts.includes(id)) {
           delete s.partPlans[id];
@@ -3241,6 +3279,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     entry: InFlightRun,
     source: LoopLinear = linear,
   ): Promise<boolean> {
+    if (isStageQa(s, entry)) {
+      if (entry.worktree !== "") {
+        await removeWithGuard(s, entry, entry.worktree, { force: true });
+      }
+      s.inFlight = s.inFlight.filter((e) => e !== entry);
+      await save();
+      log(`${entry.issueKey}: QA stopped, it runs again`);
+      return true;
+    }
     // A human who canceled or finished the issue wins: the pause never moves it back to
     // Ready (MET-289, MET-275). A read error keeps the entry for the next tick.
     let state: string;
@@ -3790,10 +3837,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return;
     }
     // The per-issue token budget counts every run of the parent, grill and plan included (D-040).
+    const ownerId = ownerIdOf(issue);
     let parentIssue: Issue | undefined = qa?.parent;
-    if (parentIssue === undefined && issue.parentId !== undefined) {
+    if (parentIssue === undefined && ownerId === issue.id) {
+      parentIssue = issue;
+    } else if (parentIssue === undefined && ownerId !== undefined) {
       try {
-        parentIssue = await linear.getIssue(issue.parentId);
+        parentIssue = await linear.getIssue(ownerId);
       } catch (error) {
         log(`${issue.key}: could not read the parent for the token budget: ${message(error)}`);
       }
@@ -3816,9 +3866,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return;
     }
     noHarness.delete(issue.id);
-    const started = await safely(`move ${issue.key} to In Progress`, () =>
-      linear.moveTo(issue.id, "In Progress"),
-    );
+    const stageQa = qa !== undefined && qa.parent.id === issue.id;
+    const started =
+      stageQa ||
+      (await safely(`move ${issue.key} to In Progress`, () =>
+        linear.moveTo(issue.id, "In Progress"),
+      ));
     if (!started) return;
     const switched = switchLine(issue.key, main, agent, choice.record, choice.why);
     if (switched !== undefined) log(switched);
@@ -3842,7 +3895,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pid,
     };
     s.inFlight.push(entry);
-    idle.reset(qa?.parent.id ?? issue.parentId ?? issue.id);
+    idle.reset(qa?.parent.id ?? ownerId ?? issue.id);
     if (qa === undefined) partFailure.set(entry, trackFailure(agentName, issue.key));
     const lastEvidence = s.shipped?.[issue.id]?.evidence;
     if (lastEvidence !== undefined) runLastEvidence.set(issue.id, lastEvidence);
@@ -3852,12 +3905,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     runFiles.set(issue.id, briefFiles(issue.description));
     if (partLevel !== undefined) runPartLevels.set(issue.id, partLevel);
     runDoneWhen.set(issue.id, briefDoneWhen(issue.description));
-    runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
+    runParents.set(issue.id, qa?.parent.id ?? ownerId ?? issue.id);
     metrics?.record({
       type: "link",
       issueId: issue.id,
       issueKey: issue.key,
-      parentId: qa?.parent.id ?? issue.parentId ?? issue.id,
+      parentId: qa?.parent.id ?? ownerId ?? issue.id,
     });
     const fail = (error: unknown): Promise<void> =>
       finish(s, entry, {
@@ -3873,7 +3926,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     if (qa !== undefined) {
       // QA always checks the PR head out afresh, so a worktree a pause kept is removed.
-      const oldCheckout = s.interrupted.find((e) => e.issueId === issue.id);
+      const oldCheckout = s.interrupted.find(
+        (e) => e.issueId === issue.id && kindOf(e.role, config.roles) === "qa",
+      );
       if (oldCheckout !== undefined) {
         s.interrupted = s.interrupted.filter((e) => e !== oldCheckout);
         // A QA checkout is never kept: remove the old one even with local changes.
@@ -4236,6 +4291,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const askOwner = () => triage.askOwner(issue, qa.parent, triaged);
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       if (result.limited === true) {
+        if (qa.parent.id === issue.id) {
+          log(`${issue.key}: QA limited, it runs again`);
+          await save();
+          return;
+        }
         // The QA agent's harness hit a usage limit: no review, no QA failure (MET-70).
         writingReady.add(issue.id);
         try {
@@ -4343,7 +4403,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     labels: readonly string[],
   ): Promise<EffectiveScope> {
     const changedFiles = part.id === undefined ? undefined : state?.shipped?.[part.id]?.files;
-    const parentId = part.parentId ?? parentIdForPart(part.id);
+    const parentId =
+      part.id !== undefined && state?.splits?.[part.id]?.self === true
+        ? part.id
+        : (part.parentId ?? parentIdForPart(part.id));
     const workflow = await workflowFor(parentId);
     const scope = effectiveScope({
       body: part.description,
@@ -4372,6 +4435,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const [parentId, record] of Object.entries(s.splits ?? {})) {
       // A build-time overlap holds the later parent: nothing of it starts, merges included.
       if (s.overlapHolds?.[parentId] !== undefined) continue;
+      const self = record.self === true;
       const shipped = record.parts.filter((id) => s.shipped?.[id] !== undefined);
       if (shipped.length === 0 && record.qa === undefined) continue;
       let parent: Issue;
@@ -4381,16 +4445,21 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${record.key}: could not read the parent for the QA scope: ${message(error)}`);
         continue;
       }
-      if (parent.state.toLowerCase() !== "in progress") continue;
+      if (!self && parent.state.toLowerCase() !== "in progress") continue;
       if (shipped.length === 0 && readScopeLabels(parent.labels).qa !== "none") continue;
-      let children: LinkedIssue[];
-      try {
-        children = await linear.listChildren(parentId);
-      } catch (error) {
-        log(`${record.key}: could not read the children for the QA scope: ${message(error)}`);
-        continue;
+      let children: LinkedIssue[] = [];
+      let parts: LinkedIssue[];
+      if (self) {
+        parts = [{ ...parent, parentId, parentKey: parent.key, blockers: [] }];
+      } else {
+        try {
+          children = await linear.listChildren(parentId);
+        } catch (error) {
+          log(`${record.key}: could not read the children for the QA scope: ${message(error)}`);
+          continue;
+        }
+        parts = children.filter((child) => record.parts.includes(child.id));
       }
-      const parts = children.filter((child) => record.parts.includes(child.id));
       for (const part of parts) {
         const info = s.shipped?.[part.id];
         if (info === undefined || part.state.toLowerCase() !== "in review") continue;
@@ -4495,13 +4564,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     feed: QuestionFeed,
     recorded: CoordinatorQuestionItem | undefined,
   ): Promise<void> {
+    const owner = ownerIdOf(issue);
     const question =
       recorded ??
       (await feed.record({
         ...gate,
         source: "plan",
-        issueId: issue.parentId ?? issue.id,
-        issueKey: issue.parentKey ?? issue.key,
+        issueId: owner ?? issue.id,
+        issueKey: owner === issue.id ? issue.key : (issue.parentKey ?? issue.key),
         movedIssueIds: [issue.id],
       }));
     let stage = feed.planGateStage(question.id);
@@ -4553,6 +4623,35 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       PART_MARKER_PREFIX,
       options.questions === undefined ? undefined : OWNER_GATE_HEADING,
     );
+    // D-110: a Ready self issue keeps its stored plan when its split record was dropped, for
+    // example after a Canceled move. Rebuild the record and dispatch it; without a stored plan
+    // leave the body unchanged and move it to Needs input.
+    for (const issue of candidates) {
+      if (s.splits?.[issue.id] !== undefined) continue;
+      if (!isSelfDescription(issue.description)) continue;
+      if (readPartMarker(issue.description, config.roles) === undefined) continue;
+      const stored = s.partPlans?.[issue.id];
+      if (stored === undefined) {
+        const moved = await safely(`move ${issue.key} to Needs input`, () =>
+          toNeedsInput(issue, {
+            reason: "The self issue has no stored plan",
+            next: NEXT_STEP.plan,
+          }),
+        );
+        if (moved) log(`${issue.key}: no stored plan for the self issue, moved to Needs input`);
+        continue;
+      }
+      const files = [...new Set(stored.plan.files.map(repoPath).filter((file) => file !== ""))];
+      s.splits ??= {};
+      s.splits[issue.id] = {
+        key: issue.key,
+        parts: [issue.id],
+        self: true,
+        files,
+        at: clock.now().toISOString(),
+      };
+      await save();
+    }
     const { ids: admitted, parents: holders, waits } = await admitParents(s);
     for (const issue of candidates) {
       if (pausedNow) break;
@@ -4577,7 +4676,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       )
         continue;
       if (marker === undefined) continue;
-      const parentRecord = issue.parentId === undefined ? undefined : s.splits?.[issue.parentId];
+      const ownerId = ownerIdOf(issue);
+      const parentRecord = ownerId === undefined ? undefined : s.splits?.[ownerId];
+      // A self issue whose record is gone (Done or Canceled before) is left alone (D-110).
+      if (parentRecord === undefined && isSelfDescription(issue.description)) continue;
       // A child the parent's split record does not list belongs to an older plan: leave it
       // alone, with no move and no comment (MET-217). A parent without a record keeps D-050's
       // "runs as before".
@@ -4605,19 +4707,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // Only an admitted in-flight parent's parts and QA start (D-050, D-108). A parent
       // without a split record was not split by the loop, so its parts keep running as before.
       // A part of a parent with no slot logs the wait line once per change.
-      if (
-        issue.parentId !== undefined &&
-        s.splits?.[issue.parentId] !== undefined &&
-        !admitted.has(issue.parentId)
-      ) {
-        const wait = waits.get(issue.parentId);
+      if (ownerId !== undefined && s.splits?.[ownerId] !== undefined && !admitted.has(ownerId)) {
+        const wait = waits.get(ownerId);
         if (wait === undefined) {
           noteWait(issue.id, issue.key, holders, waiting);
         } else {
           noteAgentWait(
             issue.id,
             issue.key,
-            parentWaitText(wait, parentRecord?.key ?? issue.parentKey ?? issue.parentId),
+            parentWaitText(wait, parentRecord?.key ?? issue.parentKey ?? ownerId),
             waiting,
           );
         }
@@ -4661,77 +4759,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (!ready) continue;
       let qa: QaContext | undefined;
       if (kindOf(marker.role, config.roles) === "qa") {
-        if (issue.parentId === undefined) continue;
+        const parentId = issue.parentId;
+        if (parentId === undefined) continue;
         // Per-part QA: review each part that is In Review at a head QA has not approved.
         // A part whose PR head did not change since its approval is not reviewed again (D-040).
         // With a split record, only the record's parts are reviewed, never an older plan's
         // marked child (MET-217).
-        const record = s.splits?.[issue.parentId];
-        const children = (await linear.listChildren(issue.parentId)).filter((child) =>
+        const record = s.splits?.[parentId];
+        const children = (await linear.listChildren(parentId)).filter((child) =>
           record === undefined ? isWorkPart(child, config.roles) : record.parts.includes(child.id),
         );
-        const parts: LinkedIssue[] = [];
-        const pendingReview: LinkedIssue[] = [];
-        const pendingPrs = new Map<string, PullRequest>();
-        const approvedHeads: Record<string, string> = {};
-        const scopes: Record<string, PartQa> = {};
-        // The parent's labels are read again on every tick (D-084).
-        let labels: readonly string[] = [];
-        try {
-          labels = (await linear.getIssue(issue.parentId)).labels;
-        } catch (error) {
-          log(`${issue.key}: could not read the parent, retrying next tick: ${message(error)}`);
-          continue;
-        }
-        for (const part of children) {
-          if (part.state.toLowerCase() !== "in review") continue;
-          const scope = await scopeOf(part, labels);
-          // A part with QA none gets no QA round; the merge path takes it (D-084).
-          if (scope.qa === "none") continue;
-          let pr: PullRequest | undefined;
-          try {
-            pr = await githubFor(repoOf(part.description)).findPrForIssue(part.key);
-          } catch (error) {
-            log(`${issue.key}: could not read the PR of ${part.key}: ${message(error)}`);
-            continue;
-          }
-          // The reviewer judges the head before QA (MET-226, D-060). Check it first: an old
-          // part whose head QA already approved, but which no reviewer has judged, must get
-          // its review instead of being skipped (MET-233).
-          // A part with review no needs no reviewer approval at its head (D-084). One review
-          // pass: an approval, or a send-back the builder has fixed, lets QA start (D-102).
-          if (
-            pr === undefined ||
-            (scope.review === "yes" && !reviewPassed(s.reviewerHeads?.[part.id], pr.headRefOid))
-          ) {
-            pendingReview.push(part);
-            if (pr !== undefined) pendingPrs.set(part.id, pr);
-            continue;
-          }
-          // Skip the QA run only when both approved the same current head. The merge entry
-          // stays pinned to the head QA reviewed, so the gate merges once the reviewer
-          // approves that same head (D-040, D-060).
-          const reviewed = s.reviewedHeads?.[part.id];
-          if (reviewed?.verdict === "approved" && reviewed.sha === pr.headRefOid) continue;
-          parts.push(part);
-          approvedHeads[part.id] = pr.headRefOid;
-          scopes[part.id] = scope.qa;
-        }
-        if (pendingReview.length > 0) {
-          // A part the normal review dispatch cannot see still gets its review (MET-226).
-          await reviewRound.backfillReviews(s, report, pendingReview, pendingPrs);
-          noteReviewWait(issue.id, issue.key, pendingReview, waiting);
-          continue;
-        }
-        if (parts.length === 0 || s.inFlight.length >= max) continue;
-        let parent: Issue;
-        try {
-          parent = await linear.getIssue(issue.parentId);
-        } catch (error) {
-          log(`${issue.key}: could not read the parent, retrying next tick: ${message(error)}`);
-          continue;
-        }
-        qa = { parent, parts, approvedHeads, scopes };
+        qa = await qaContextFor(s, report, waiting, issue, parentId, children);
+        if (qa === undefined) continue;
       }
       // D-092: a part or QA round needs the Project's slot and a daemon run slot. A part of a
       // parent with no split record runs as before D-050, outside the Project slots.
@@ -4742,6 +4781,122 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       } finally {
         // A round that did not start gives its slot back at once.
         if (qa?.slot !== undefined && !qa.slot.taken) qa.slot.lease.release();
+      }
+    }
+    await dispatchStageQa(s, report, waiting, admitted);
+  }
+
+  /**
+   * The QA round for the parts In Review at a head QA has not approved (D-040, D-084, D-102),
+   * or undefined when nothing can run now. A part whose review is pending gets it first.
+   */
+  async function qaContextFor(
+    s: LoopState,
+    report: TickReport,
+    waiting: Set<string>,
+    qaIssue: Pick<LinkedIssue, "id" | "key">,
+    parentId: string,
+    children: readonly LinkedIssue[],
+  ): Promise<QaContext | undefined> {
+    const parts: LinkedIssue[] = [];
+    const pendingReview: LinkedIssue[] = [];
+    const pendingPrs = new Map<string, PullRequest>();
+    const approvedHeads: Record<string, string> = {};
+    const scopes: Record<string, PartQa> = {};
+    // The parent's labels are read again on every tick (D-084).
+    let labels: readonly string[] = [];
+    try {
+      labels = (await linear.getIssue(parentId)).labels;
+    } catch (error) {
+      log(`${qaIssue.key}: could not read the parent, retrying next tick: ${message(error)}`);
+      return undefined;
+    }
+    for (const part of children) {
+      if (part.state.toLowerCase() !== "in review") continue;
+      const scope = await scopeOf(part, labels);
+      // A part with QA none gets no QA round; the merge path takes it (D-084).
+      if (scope.qa === "none") continue;
+      let pr: PullRequest | undefined;
+      try {
+        pr = await githubFor(repoOf(part.description)).findPrForIssue(part.key);
+      } catch (error) {
+        log(`${qaIssue.key}: could not read the PR of ${part.key}: ${message(error)}`);
+        continue;
+      }
+      // The reviewer judges the head before QA (MET-226, D-060). Check it first: an old
+      // part whose head QA already approved, but which no reviewer has judged, must get
+      // its review instead of being skipped (MET-233).
+      // A part with review no needs no reviewer approval at its head (D-084). One review
+      // pass: an approval, or a send-back the builder has fixed, lets QA start (D-102).
+      if (
+        pr === undefined ||
+        (scope.review === "yes" && !reviewPassed(s.reviewerHeads?.[part.id], pr.headRefOid))
+      ) {
+        pendingReview.push(part);
+        if (pr !== undefined) pendingPrs.set(part.id, pr);
+        continue;
+      }
+      // Skip the QA run only when both approved the same current head. The merge entry
+      // stays pinned to the head QA reviewed, so the gate merges once the reviewer
+      // approves that same head (D-040, D-060).
+      const reviewed = s.reviewedHeads?.[part.id];
+      if (reviewed?.verdict === "approved" && reviewed.sha === pr.headRefOid) continue;
+      parts.push(part);
+      approvedHeads[part.id] = pr.headRefOid;
+      scopes[part.id] = scope.qa;
+    }
+    if (pendingReview.length > 0) {
+      // A part the normal review dispatch cannot see still gets its review (MET-226).
+      await reviewRound.backfillReviews(s, report, pendingReview, pendingPrs);
+      noteReviewWait(qaIssue.id, qaIssue.key, pendingReview, waiting);
+      return undefined;
+    }
+    if (parts.length === 0 || s.inFlight.length >= config.limits.max_concurrent) return undefined;
+    let parent: Issue;
+    try {
+      parent = await linear.getIssue(parentId);
+    } catch (error) {
+      log(`${qaIssue.key}: could not read the parent, retrying next tick: ${message(error)}`);
+      return undefined;
+    }
+    return { parent, parts, approvedHeads, scopes };
+  }
+
+  /** QA as a stage (D-110): QA of each admitted self issue In Review, on its own PR. */
+  async function dispatchStageQa(
+    s: LoopState,
+    report: TickReport,
+    waiting: Set<string>,
+    admitted: ReadonlySet<string>,
+  ): Promise<void> {
+    for (const [id, record] of Object.entries(s.splits ?? {})) {
+      if (pausedNow) break;
+      if (record.self !== true) continue;
+      if (!admitted.has(id)) continue;
+      if (s.inFlight.some((e) => e.issueId === id) || live.has(id)) continue;
+      if (s.pendingQa?.[id] !== undefined) continue;
+      if (s.pendingReview?.[id] !== undefined || s.pendingReviewSettle?.[id] !== undefined)
+        continue;
+      if (stillWaiting(s.triage?.backoff?.[id], clock.now())) continue;
+      if ((s.merges ?? []).some((entry) => entry.prs.some((pr) => pr.partId === id))) continue;
+      let issue: Issue;
+      try {
+        issue = await linear.getIssue(id);
+      } catch (error) {
+        log(`${record.key}: could not read it for QA: ${message(error)}`);
+        continue;
+      }
+      if (issue.state.toLowerCase() !== "in review") continue;
+      const self: LinkedIssue = { ...issue, parentId: id, parentKey: issue.key, blockers: [] };
+      const qa = await qaContextFor(s, report, waiting, self, id, [self]);
+      if (qa === undefined) continue;
+      if (!admitRun(s, "qa", true)) continue;
+      if (!admitQa(qa)) continue;
+      try {
+        await dispatch(s, self, (await workflowFor(id)).roles.qa ?? "qa", qa, report, waiting);
+      } finally {
+        // A round that did not start gives its slot back at once.
+        if (qa.slot !== undefined && !qa.slot.taken) qa.slot.lease.release();
       }
     }
   }
@@ -4782,6 +4937,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       .map(([, entry]) => entry)
       .sort((a, b) => a.index - b.index);
     const index = siblings.findIndex((entry) => entry.key === record.key);
+    const onIssue = s.splits?.[record.parentId]?.self === true;
     const result = await planIssue(parent, {
       adapter: tracked(harness),
       agent,
@@ -4796,8 +4952,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       roles: config.roles,
       agents: config.agents,
       replan: {
-        parts: siblings.map((entry) => entry.plan),
-        index,
+        parts: onIssue
+          ? [{ ...record.plan, doneWhen: record.doneWhen.map((_, i) => i + 1) }]
+          : siblings.map((entry) => entry.plan),
+        index: onIssue ? 0 : index,
         reason,
         partKey: part.key,
       },
@@ -4865,18 +5023,26 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       level: record.plan.level ?? "senior",
     };
     const markerId = readPartMarker(part.description, config.roles)?.id ?? record.plan.role;
-    const body = formatPartDescription(
-      parent,
-      {
-        ...fixed,
-        role: record.plan.role,
-        level: record.plan.level ?? "senior",
-        calls: record.calls.map((_, i) => i + 1),
-      },
-      markerId,
-      record.calls,
-      projectRepos,
-    );
+    const body = onIssue
+      ? formatSelfDescription({
+          issue: parent,
+          part: keptPlan,
+          doneWhen: record.doneWhen,
+          calls: record.calls,
+          repos: projectRepos,
+        })
+      : formatPartDescription(
+          parent,
+          {
+            ...fixed,
+            role: record.plan.role,
+            level: record.plan.level ?? "senior",
+            calls: record.calls.map((_, i) => i + 1),
+          },
+          markerId,
+          record.calls,
+          projectRepos,
+        );
     if (
       !(await safely(`update the plan of ${part.key}`, () =>
         linear.updateDescription(part.id, body),
@@ -4887,7 +5053,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const now = clock.now().toISOString();
     const replans = (record.replans ?? 0) + 1;
     record.plan = keptPlan;
-    record.doneWhen = partDoneWhen(parent, fixed);
+    if (!onIssue) record.doneWhen = partDoneWhen(parent, fixed);
     record.version += 1;
     record.at = now;
     record.replans = replans;
@@ -5231,6 +5397,40 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
 
+    const splitOptions: SplitOptions = {
+      protectedPaths: config.merge.protected_paths,
+      protectedPathsFor: async (name) => {
+        const repo = repoByName.get(name);
+        if (repo === undefined) return config.merge.protected_paths;
+        try {
+          return (await configFor(repo.path)).merge.protected_paths;
+        } catch (error) {
+          log(
+            `${repo.name}: could not read its [merge] config for the level floor: ${message(error)}`,
+          );
+          return config.merge.protected_paths;
+        }
+      },
+      log,
+      repos: projectRepos,
+      project: await planProject(),
+      roles: config.roles,
+      ...(workflow.roles.build === undefined ? {} : { roleOverride: workflow.roles.build }),
+      workflow: scopeWorkflowOf(workflow),
+    };
+    // D-110: one builder per issue. A record without `self` finishes on the old split path.
+    if (record?.self === true || (record === undefined && options.legacySplit !== true)) {
+      await buildOnIssue(
+        s,
+        issue,
+        shouldGrill ? plan : undefined,
+        grillCalls,
+        splitOptions,
+        report,
+      );
+      return;
+    }
+
     // Read the children again after the grill and plan, then pass only the explicit reuse set.
     // A record names the current split; without one, this tick's plan does. Every other child
     // is left alone, never reused (MET-216). The post-grill read is a direct read: grill and
@@ -5276,27 +5476,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (tickRead !== undefined) {
       for (const child of reuse) tickRead.add(child);
     }
-    const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
-      protectedPaths: config.merge.protected_paths,
-      protectedPathsFor: async (name) => {
-        const repo = repoByName.get(name);
-        if (repo === undefined) return config.merge.protected_paths;
-        try {
-          return (await configFor(repo.path)).merge.protected_paths;
-        } catch (error) {
-          log(
-            `${repo.name}: could not read its [merge] config for the level floor: ${message(error)}`,
-          );
-          return config.merge.protected_paths;
-        }
-      },
-      log,
-      repos: projectRepos,
-      project: await planProject(),
-      roles: config.roles,
-      ...(workflow.roles.build === undefined ? {} : { roleOverride: workflow.roles.build }),
-      workflow: scopeWorkflowOf(workflow),
-    });
+    const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, splitOptions);
     if (state !== undefined) {
       state.splits ??= {};
       // A re-split keeps the record's first time: admission is oldest first (D-050). Only a
@@ -5367,6 +5547,178 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     );
   }
 
+  /**
+   * One builder per issue (D-110): the plan's first part builds on the issue itself, and each
+   * other part is filed as a sibling issue in Backlog. `plan` is undefined when a later tick
+   * finishes a self record that is already saved. The issue stays Ready for dispatch.
+   */
+  async function buildOnIssue(
+    s: LoopState,
+    issue: Issue,
+    plan: SplitPlan | undefined,
+    calls: readonly Call[],
+    splitOptions: SplitOptions,
+    report: TickReport,
+  ): Promise<void> {
+    if (plan !== undefined) {
+      const first = plan.parts[0];
+      if (first === undefined) return;
+      const part = await selfPart(issue, first, splitOptions);
+      const now = clock.now().toISOString();
+      const files = [...new Set(part.files.map(repoPath).filter((file) => file !== ""))];
+      const at = s.splits?.[issue.id]?.at ?? now;
+      s.splits ??= {};
+      s.splits[issue.id] = {
+        key: issue.key,
+        parts: [issue.id],
+        self: true,
+        files,
+        at,
+        ...(plan.reason === undefined ? {} : { reason: plan.reason }),
+        ...(plan.parts.length > 1
+          ? {
+              siblings: [],
+              pendingSiblings: plan.parts.slice(1).map((p) => ({
+                title: p.title,
+                description: formatSiblingDescription(issue, p),
+              })),
+            }
+          : {}),
+      };
+      s.partPlans ??= {};
+      s.partPlans[issue.id] = {
+        parentId: issue.id,
+        parentKey: issue.key,
+        key: issue.key,
+        index: 0,
+        plan: part,
+        doneWhen: partDoneWhen(issue, first),
+        calls: resolvePartCalls(first, calls),
+        version: 1,
+        at: now,
+      };
+      await save();
+    }
+    const record = s.splits?.[issue.id];
+    const planRecord = s.partPlans?.[issue.id];
+    if (record === undefined || planRecord === undefined) {
+      if (record !== undefined && s.splits !== undefined) {
+        delete s.splits[issue.id];
+        await save();
+      }
+      log(`${issue.key}: no stored plan for the issue, planning again next tick`);
+      return;
+    }
+    if (!(await fileSiblings(s, issue, record))) return;
+    const description = formatSelfDescription({
+      issue,
+      part: planRecord.plan,
+      doneWhen: planRecord.doneWhen,
+      calls: planRecord.calls,
+      repos: projectRepos,
+      narrow: (record.siblings ?? []).length > 0,
+    });
+
+    const now = clock.now().toISOString();
+    const scope = await scopeOf(
+      { id: issue.id, key: issue.key, description, parentId: issue.id },
+      issue.labels,
+    );
+    const warning =
+      scope.qa === "repo" ? noLiveQaWarning(config.qa, s.qaLiveWarned, now) : undefined;
+    const siblings = record.siblings ?? [];
+    const reason = plan?.reason ?? record.reason;
+    await linear.comment(
+      issue.id,
+      formatSelfPlanComment({
+        key: issue.key,
+        part: planRecord.plan,
+        scope,
+        siblings,
+        ...(projectRepos[0] === undefined ? {} : { workingRepo: projectRepos[0].name }),
+        ...(reason === undefined ? {} : { reason }),
+        ...(warning === undefined ? {} : { noLiveQa: warning.line }),
+      }),
+    );
+    if (warning !== undefined) {
+      s.qaLiveWarned = warning.warnedAt;
+      await save();
+    }
+    await linear.updateDescription(issue.id, description);
+    recordStudioStop(issue.id, "build");
+    clearSwitch(issue.id);
+    report.split.push(issue.key);
+    log(
+      `${issue.key}: planned as one part (${planRecord.plan.role}), built on the issue` +
+        (siblings.length > 0 ? `; siblings ${siblings.join(", ")}` : ""),
+    );
+  }
+
+  /** Files each pending sibling issue in Backlog, related to the issue (D-110). False when a create failed. */
+  async function fileSiblings(_s: LoopState, issue: Issue, record: SplitRecord): Promise<boolean> {
+    while ((record.pendingSiblings ?? []).length > 0) {
+      const next = record.pendingSiblings?.[0];
+      if (next === undefined) break;
+      let created: BoardIssue;
+      try {
+        created = await linear.createIssue({
+          title: next.title,
+          description: next.description,
+          state: "Backlog",
+        });
+      } catch (error) {
+        log(`${issue.key}: could not file a sibling issue, retrying next tick: ${message(error)}`);
+        return false;
+      }
+      record.siblings ??= [];
+      record.siblings.push(created.key);
+      record.pendingSiblings?.shift();
+      if ((record.pendingSiblings ?? []).length === 0) delete record.pendingSiblings;
+      const relate = linear.createRelatedRelation;
+      if (relate !== undefined) {
+        record.pendingRelations ??= [];
+        record.pendingRelations.push({ id: created.id, key: created.key });
+      }
+      await save();
+      log(`${issue.key}: filed sibling ${created.key} in Backlog`);
+      if (relate !== undefined) {
+        const related = await safely(`relate ${created.key} to ${issue.key}`, () =>
+          relate.call(linear, issue.id, created.id),
+        );
+        if (related) {
+          record.pendingRelations = (record.pendingRelations ?? []).filter(
+            (entry) => entry.id !== created.id,
+          );
+          if (record.pendingRelations.length === 0) delete record.pendingRelations;
+          await save();
+        }
+      }
+    }
+    return true;
+  }
+
+  /** Retries the sibling related relations a failed call left in loop state (D-110). */
+  async function retryPendingRelations(s: LoopState): Promise<void> {
+    if (s.splits === undefined) return;
+    const relate = linear.createRelatedRelation;
+    if (relate === undefined) return;
+    let changed = false;
+    for (const [ownerId, record] of Object.entries(s.splits)) {
+      if (record.pendingRelations === undefined) continue;
+      const remaining: Array<{ id: string; key: string }> = [];
+      for (const entry of record.pendingRelations) {
+        const related = await safely(`relate ${entry.key} to ${record.key}`, () =>
+          relate.call(linear, ownerId, entry.id),
+        );
+        if (!related) remaining.push(entry);
+      }
+      if (remaining.length === 0) delete record.pendingRelations;
+      else record.pendingRelations = remaining;
+      changed = true;
+    }
+    if (changed) await save();
+  }
+
   /** True when a parent in this state no longer holds a max_parents slot (MET-174, MET-209). */
   function endsParentSlot(state: string): boolean {
     const current = state.toLowerCase();
@@ -5425,6 +5777,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     record: NonNullable<LoopState["splits"]>[string],
   ): Promise<CountedFiles> {
     if (record.files === undefined) return "all";
+    if (record.self === true) {
+      const merged = (s.merges ?? []).some((entry) =>
+        entry.prs.some((pr) => pr.partId === id && pr.mergedAt !== undefined),
+      );
+      if (merged) return [];
+      const files = [...record.files, ...(s.shipped?.[id]?.files ?? [])];
+      return [...new Set(files.map(repoPath).filter((file) => file !== ""))];
+    }
     let children: LinkedIssue[];
     try {
       children = await linear.listChildren(id);
@@ -5662,7 +6022,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     log(`${key} waits, ${ordered.map((part) => `${part.key} review pending`).join(", ")}`);
   }
 
+  /** Epics already logged, by issue id (D-110). */
+  const epicsLogged = new Set<string>();
+  /** Self issues already logged for a part marker role that config lacks (D-110). */
+  const missingRoleLogged = new Set<string>();
+
   async function splitReady(report: TickReport, waits: Set<string>): Promise<void> {
+    const isEpicSkipped = (issue: Issue, children: readonly LinkedIssue[]): boolean => {
+      if (!isEpic(children, config.roles)) return false;
+      if (!epicsLogged.has(issue.id)) {
+        epicsLogged.add(issue.id);
+        log(
+          `${issue.key} is an epic: it has child issues that are not harnessd parts, so the loop does not grill or build it`,
+        );
+      }
+      return true;
+    };
     // A permanent outside error pauses intake: no new parent is split until it ends (D-068).
     const pause = state?.triage?.intakePause;
     if (pause !== undefined) {
@@ -5695,7 +6070,33 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (pausedNow) break;
       const record = state?.splits?.[issue.id];
       if (record === undefined) {
-        work.push({ issue, grill: true });
+        let children: LinkedIssue[];
+        try {
+          children = await linear.listChildren(issue.id);
+        } catch (error) {
+          log(`${issue.key}: could not read the children, retrying next tick: ${message(error)}`);
+          continue;
+        }
+        if (isEpicSkipped(issue, children)) continue;
+        work.push({ issue, grill: true, children });
+        continue;
+      }
+      if (record.self === true) {
+        const role = readPartMarkerRole(issue.description);
+        if (role !== undefined && config.roles[role] === undefined) {
+          const moved = await safely(`move ${issue.key} to Needs input`, () =>
+            toNeedsInput(issue, {
+              reason: `Role ${role} is not in config`,
+              next: NEXT_STEP.plan,
+            }),
+          );
+          if (moved && !missingRoleLogged.has(issue.id)) {
+            missingRoleLogged.add(issue.id);
+            log(`${issue.key}: role ${role} is not in config; moved to Needs input`);
+          }
+          continue;
+        }
+        work.push({ issue, grill: false });
         continue;
       }
       let children: LinkedIssue[];
@@ -5742,6 +6143,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         await save();
       }
+      if (isEpicSkipped(issue, children)) continue;
       work.push({ issue, grill: true, children });
     }
     if (pausedNow) return;
@@ -6218,6 +6620,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
     await closeMergedParents(s);
     const terminalParents = await repairSplits(s);
+    await retryPendingRelations(s);
     await repairWorkflowPins(s);
     // The idle watchdog runs after the split cleanup, so it reads only parents still in flight
     // and a run or state change this tick resets the marker before it can post (D-095).

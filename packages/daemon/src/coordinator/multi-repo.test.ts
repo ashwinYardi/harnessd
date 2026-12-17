@@ -300,6 +300,7 @@ async function world(options: {
       return { exitCode: 0, timedOut: false, output: "ok" };
     },
     ship: shipPart,
+    legacySplit: true,
     log: (line) => logs.push(line),
     pid: 4242,
   });

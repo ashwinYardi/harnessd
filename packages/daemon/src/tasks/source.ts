@@ -105,6 +105,8 @@ export interface TaskSource {
   createSubIssue(parentId: string, input: CreateSubIssueInput): Promise<LinkedIssue>;
   /** `blockerId` blocks `blockedId`. */
   createBlocksRelation(blockerId: string, blockedId: string): Promise<void>;
+  /** Links two issues with Linear's "related" relation (D-110). Optional: a source without it skips the link. */
+  createRelatedRelation?(issueId: string, relatedId: string): Promise<void>;
   /** One cheap read that fails when the source is unreachable or the token is revoked (D-068). */
   probe(): Promise<string>;
   /** Drops pooled connections after repeated network failures (D-058). Optional. */

@@ -2456,6 +2456,8 @@ export async function settleQa(
   deps: QaSettleDeps,
 ): Promise<QaSettlement> {
   const { qa, parent } = input;
+  /** QA as a stage (D-110): the QA issue is the part and the parent, so a QA write never moves it. */
+  const stage = qa.id === parent.id;
   const log = deps.log ?? (() => {});
   const steps = deps.steps;
   const done = new Set(steps?.done ?? []);
@@ -2500,8 +2502,10 @@ export async function settleQa(
     ].join("\n");
     await safely(`comment on ${qa.key}`, () => deps.linear.comment(qa.id, `${body}\n`));
     // Per-part QA: the QA sub-issue stays Ready for the next part, and moves to Done after
-    // the last part merges (D-040).
-    await safely(`move ${qa.key} to Ready`, () => deps.linear.moveTo(qa.id, "Ready"));
+    // the last part merges (D-040). QA as a stage never moves the issue (D-110).
+    if (!stage) {
+      await safely(`move ${qa.key} to Ready`, () => deps.linear.moveTo(qa.id, "Ready"));
+    }
     if (stopped) return "pending";
     delete state.qaFailures[parent.id];
     clearFailingCases(state, parent.id);
@@ -2556,12 +2560,14 @@ export async function settleQa(
     );
     const why = {
       reason: `QA not judged twice on ${twice.part.key}: ${twice.counted.reasons.join("; ")}`,
-      next: NEXT_STEP.qa(qa.key, parent.key),
+      next: stage ? NEXT_STEP.issueQa(parent.key) : NEXT_STEP.qa(qa.key, parent.key),
     };
     await safely(`move ${parent.key} to Needs input`, () =>
-      toNeedsInput(parent, { ...why, reason: `${qa.key} ${why.reason}` }),
+      toNeedsInput(parent, { ...why, reason: stage ? why.reason : `${qa.key} ${why.reason}` }),
     );
-    await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
+    if (!stage) {
+      await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
+    }
     await safely(
       "send the notice",
       () =>
@@ -2590,8 +2596,10 @@ export async function settleQa(
     const reasons = notApproved.map((r) =>
       r.notJudged === undefined ? oneLine(r.error ?? "unknown") : notJudgedReason(r),
     );
-    log(`${qa.key}: QA not judged (${reasons.join("; ")}), re-queued`);
-    await safely(`re-queue ${qa.key}`, () => deps.linear.moveTo(qa.id, "Ready"));
+    log(`${qa.key}: QA not judged (${reasons.join("; ")}), ${stage ? "runs again" : "re-queued"}`);
+    if (!stage) {
+      await safely(`re-queue ${qa.key}`, () => deps.linear.moveTo(qa.id, "Ready"));
+    }
     if (stopped) return "pending";
     commitCounts();
     return "requeued";
@@ -2612,7 +2620,9 @@ export async function settleQa(
           : `QA failed ${times(failures)} for ${parent.key}, so this needs a human (D-108)`;
     const body = [
       `**harnessd QA**: ${failedText}. ` +
-        `${qa.key} and ${parent.key} are in Needs input, and nothing is sent back again.`,
+        (stage
+          ? `${parent.key} is in Needs input, and nothing is sent back again.`
+          : `${qa.key} and ${parent.key} are in Needs input, and nothing is sent back again.`),
       "",
       "Last round:",
       ...lines,
@@ -2626,10 +2636,12 @@ export async function settleQa(
           : `QA failed ${times(failures)}`;
     const why = {
       reason: `${reason}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
-      next: NEXT_STEP.qa(qa.key, parent.key),
+      next: stage ? NEXT_STEP.issueQa(parent.key) : NEXT_STEP.qa(qa.key, parent.key),
     };
     await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
-    await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
+    if (!stage) {
+      await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
+    }
     await safely(
       "send the notice",
       () =>
@@ -2688,8 +2700,10 @@ export async function settleQa(
     "",
     ...lines,
   ].join("\n");
-  await safely(`comment on ${qa.key}`, () => deps.linear.comment(qa.id, `${body}\n`));
-  await safely(`re-queue ${qa.key}`, () => deps.linear.moveTo(qa.id, "Ready"));
+  if (!stage) {
+    await safely(`comment on ${qa.key}`, () => deps.linear.comment(qa.id, `${body}\n`));
+    await safely(`re-queue ${qa.key}`, () => deps.linear.moveTo(qa.id, "Ready"));
+  }
   if (stopped) return "pending";
   state.qaFailures[parent.id] = failures;
   state.qaFailingCases ??= {};

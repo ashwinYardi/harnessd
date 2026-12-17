@@ -83,6 +83,7 @@ export const STATE_TYPES: Record<string, string> = {
 export class FakeLinear implements LoopLinear {
   issues = new Map<string, FakeIssue>();
   relations: Array<{ blocker: string; blocked: string }> = [];
+  related: Array<{ issue: string; related: string }> = [];
   comments: Array<{ key: string; body: string }> = [];
   descriptions: Array<{ key: string; description: string }> = [];
   moves: Array<{ key: string; state: WorkflowStateName }> = [];
@@ -227,6 +228,10 @@ export class FakeLinear implements LoopLinear {
 
   async createBlocksRelation(blockerId: string, blockedId: string) {
     this.relations.push({ blocker: blockerId, blocked: blockedId });
+  }
+
+  async createRelatedRelation(issueId: string, relatedId: string) {
+    this.related.push({ issue: issueId, related: relatedId });
   }
 
   async createIssue(input: CreateIssueInput): Promise<BoardIssue> {
@@ -797,6 +802,7 @@ export function setup(
         prUrl: "https://github.test/o/r/pull/1",
         created: false,
       })),
+    legacySplit: true,
     ...options.extra,
   });
   return { loop, linear, adapter, wt, gh, commands, memory, notes, pings, logs };

@@ -1276,6 +1276,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
       return outcomes;
     },
     async askOwner(qaIssue, parent, outcomes) {
+      const stage = qaIssue.id === parent.id;
       for (const o of outcomes) {
         if (o.stop !== undefined) {
           const reason = o.stop;
@@ -1287,9 +1288,13 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           );
           const why = {
             reason: `${upperFirst(reason)} on ${o.part.key}`,
-            next: NEXT_STEP.external(qaIssue.key, parent.key),
+            next: stage
+              ? NEXT_STEP.issueQa(parent.key)
+              : NEXT_STEP.external(qaIssue.key, parent.key),
           };
-          await safely(`move ${qaIssue.key} to Needs input`, () => toNeedsInput(qaIssue, why));
+          if (!stage) {
+            await safely(`move ${qaIssue.key} to Needs input`, () => toNeedsInput(qaIssue, why));
+          }
           await safely(`move ${parent.key} to Needs input`, () =>
             toNeedsInput(parent, { ...why, reason: qaParentReason(qaIssue.key, why.reason) }),
           );
@@ -1314,11 +1319,11 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         // A failed move leaves no card and escalates nothing; the next tick asks again.
         const answer = {
           reason: `${o.part.key} needs an owner decision (${e.trigger}): ${e.question}`,
-          next: NEXT_STEP.answer,
+          next: stage ? NEXT_STEP.issueQa(parent.key) : NEXT_STEP.answer,
         };
-        const qaMoved = await safely(`move ${qaIssue.key} to Needs input`, () =>
-          toNeedsInput(qaIssue, answer),
-        );
+        const qaMoved =
+          stage ||
+          (await safely(`move ${qaIssue.key} to Needs input`, () => toNeedsInput(qaIssue, answer)));
         if (!qaMoved) continue;
         await deps.escalate(
           parent,
@@ -1340,7 +1345,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             trigger: e.trigger,
             options: [...e.options],
             recommendation: e.recommendation,
-            movedIssueIds: [parent.id, qaIssue.id],
+            movedIssueIds: stage ? [] : [parent.id, qaIssue.id],
           },
         );
       }

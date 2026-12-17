@@ -50,7 +50,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Blocked**: an issue whose PR waits for a human at the merge gate (D-013), for example because it touches a protected path. An issue that only waits for another issue is not Blocked; it shows its blockers.
 
-**Split reason**: the plan's `reason` when the coordinator plans more than one part, for example work that will not fit one part of size M, or independent chunks. One part is the default and needs no split reason, only a `reason` (D-071). _Avoid_: size rule.
+**Split reason**: the plan's `reason` when the coordinator plans more than one part, for example work that will not fit one part of size M, or independent chunks. One part is the default and needs no split reason, only a `reason` (D-071). Since D-110 each part after the first becomes a sibling issue. _Avoid_: size rule.
 
 **Budget used**: elapsed wall-clock time of a run over its size budget (S 30 min, M 2 h, D-014).
 
@@ -132,6 +132,14 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 **Architect**: the agent kind that grills each issue and writes each part's build plan (D-109). _Avoid_: planner.
 
 **Build plan**: a part's exact plan: files, signatures, steps, tests first, verify commands and what not to touch (D-109). _Avoid_: spec, when you mean the build plan.
+
+**Issue build**: one issue built by one builder on one branch with one PR. The issue body carries the part brief above the issue as filed (D-110). _Avoid_: self part, single part.
+
+**QA stage**: QA of an issue on its own PR. The verdict goes to the issue and to `loop.json`, never to a QA sub-issue (D-110). _Avoid_: QA ticket.
+
+**Sibling issue**: an issue the architect files in Backlog for an extra outcome of a plan. It is related to the original, not its child, and runs as its own issue (D-110). _Avoid_: part, sub-issue.
+
+**Epic**: an issue with a child issue that is not a harnessd part. It only groups issues: the loop never grills or builds it (D-110).
 
 **Role**: a duty in a Project, with its kind, skills, instructions and file areas, such as `backend` or `docs`. Roles are Project data; the five default roles are presets (D-101). _Avoid_: lane, position.
 

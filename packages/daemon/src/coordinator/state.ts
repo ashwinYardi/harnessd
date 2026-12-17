@@ -312,6 +312,16 @@ export interface SplitRecord {
   qa?: string;
   /** The union of the parts' Files lists, repo-relative and normalized (D-096). */
   files?: string[];
+  /** True for an issue built on itself: one builder, one branch, one PR (D-110). `parts` is `[<issue id>]` and `qa` is absent. */
+  self?: boolean;
+  /** Keys of the sibling issues filed from this issue's plan, in plan order (D-110). */
+  siblings?: string[];
+  /** Sibling issues still to file, in plan order (D-110). */
+  pendingSiblings?: Array<{ title: string; description: string }>;
+  /** Sibling related relations still to create, by sibling id and key (D-110). */
+  pendingRelations?: Array<{ id: string; key: string }>;
+  /** Why the plan is one part or splits, for the plan comment on a retry (D-110). */
+  reason?: string;
   at: string;
 }
 
@@ -1117,8 +1127,37 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
     if (typeof s.key !== "string" || s.key === "") continue;
     if (!Array.isArray(s.parts) || s.parts.length === 0) continue;
     if (!s.parts.every((p) => typeof p === "string" && p !== "")) continue;
+    if (s.self === true && (s.parts.length !== 1 || s.parts[0] !== id)) continue;
     if (s.qa !== undefined && (typeof s.qa !== "string" || s.qa === "")) continue;
     if (typeof s.at !== "string" || s.at === "") continue;
+    const pendingSiblings =
+      Array.isArray(s.pendingSiblings) && s.pendingSiblings.length > 0
+        ? s.pendingSiblings.map((entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { title?: unknown }).title === "string" &&
+            (entry as { title: string }).title !== "" &&
+            typeof (entry as { description?: unknown }).description === "string"
+              ? {
+                  title: (entry as { title: string }).title,
+                  description: (entry as { description: string }).description,
+                }
+              : undefined,
+          )
+        : undefined;
+    const pendingRelations =
+      Array.isArray(s.pendingRelations) && s.pendingRelations.length > 0
+        ? s.pendingRelations.map((entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { id?: unknown }).id === "string" &&
+            (entry as { id: string }).id !== "" &&
+            typeof (entry as { key?: unknown }).key === "string" &&
+            (entry as { key: string }).key !== ""
+              ? { id: (entry as { id: string }).id, key: (entry as { key: string }).key }
+              : undefined,
+          )
+        : undefined;
     out[id] = {
       key: s.key,
       parts: s.parts,
@@ -1126,6 +1165,17 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
       ...(Array.isArray(s.files) && s.files.every((f) => typeof f === "string" && f !== "")
         ? { files: s.files }
         : {}),
+      ...(s.self === true ? { self: true } : {}),
+      ...(Array.isArray(s.siblings) && s.siblings.every((k) => typeof k === "string" && k !== "")
+        ? { siblings: s.siblings }
+        : {}),
+      ...(pendingSiblings?.every((entry) => entry !== undefined)
+        ? { pendingSiblings: pendingSiblings as Array<{ title: string; description: string }> }
+        : {}),
+      ...(pendingRelations?.every((entry) => entry !== undefined)
+        ? { pendingRelations: pendingRelations as Array<{ id: string; key: string }> }
+        : {}),
+      ...(typeof s.reason === "string" && s.reason !== "" ? { reason: s.reason } : {}),
       at: s.at,
     };
   }

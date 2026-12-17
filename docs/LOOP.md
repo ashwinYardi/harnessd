@@ -1,6 +1,6 @@
 # The autonomy loop
 
-`harnessd run` polls each Project’s task source, splits Ready issues into sub-issues, runs one agent per sub-issue, has QA review every PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014). Code: `packages/daemon/src/coordinator/loop.ts`.
+`harnessd run` polls each Project’s task source, grills and plans each Ready issue, runs one builder on the issue itself, has the reviewer and QA check its PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014, D-110). Code: `packages/daemon/src/coordinator/loop.ts`.
 
 Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065). The loop writes its `triage` messages as Linear comments (D-068).
 
@@ -263,7 +263,36 @@ naming the stages unless the body sets `ownerConfirmed: true` (`--owner-confirme
 and the saved version records `ownerConfirmed`. A role that the current version or any pinned
 version names cannot be removed: role removal answers 409 `role_in_use`.
 
+## One builder per issue (D-110)
+
+After grill and plan, harnessd creates no sub-issue. One builder builds the issue itself, on one branch, with one PR. The loop writes the plan's first part into the issue body as a part brief. The brief comes first and starts with the part marker. The issue as filed follows under **Issue as filed**. A re-plan replaces only the brief. `loop.json` keeps one split record per issue, with `self: true` and `parts: [<issue id>]`. `partPlans` keeps the stored plan under the issue id (D-109). The builder gets `.harnessd/plan.md` as before.
+
+The builder is picked by the plan's role and level, as a part is (D-101, D-108). After the plan the issue stays Ready. Dispatch moves it to In Progress, the ship step to In Review, and the merge gate to Done.
+
+QA runs as a stage on the issue's own PR when the issue is In Review and its one review passed (D-102). There is no QA sub-issue. The verdict goes to the issue as a comment, and to `loop.json` under the issue id. QA never moves the issue itself. A send-back moves it to Ready, and an escalation to Needs input. The D-108 progress rule, the cap of 4 rounds, re-QA with saved cases (D-052, D-056) and the triage classes (D-068) do not change. A QA run that a restart or a pause interrupts runs again. The issue stays In Review.
+
+A plan may still have up to 6 parts. Part 1 builds on the issue. harnessd files each other part as a new issue in Backlog, in the same project, related to the original, with its own Done when. A sibling is not a child and never runs as a part. The original's Done when narrows to the items of part 1. The plan check limits do not change, so an issue gets at most 5 siblings. A sibling runs its own grill and plan once the owner moves it to Ready.
+
+An issue with a child that is not a harnessd part is an epic. The loop never grills or builds it, and logs one line.
+
+`limits.max_parents` counts issues in flight: issues built on themselves, and split parents from before this record. The overlap gate checks each issue's planned files (D-096, D-108).
+
+A split record without `self` finishes on the old path: its sub-issues, its QA sub-issue, per-part QA and the old merge. New work never splits. The loop option `legacySplit` keeps the old path for tests only. Remove the old split path, the QA sub-issue code, `legacySplit` and their tests once no split record without `self` is left in any Project.
+
+Log lines:
+- `<key>: no stored plan for the issue, planning again next tick`
+- `<key>: could not file a sibling issue, retrying next tick: <error>`
+- `<key>: filed sibling <sibling key> in Backlog`
+- `<key>: planned as one part (<role>), built on the issue`, with `; siblings <keys>` when there are siblings
+- `<key> is an epic: it has child issues that are not harnessd parts, so the loop does not grill or build it`
+- `<key>: could not read it for QA: <error>`
+- `<key>: QA limited, it runs again`
+- `<key>: interrupted QA dropped, it runs again`
+- `<key>: QA stopped, it runs again`
+
 ## Split
+Since D-110, new work does not split: see "One builder per issue". This section describes the old path. Only split records made before D-110 use it.
+
 Every Ready issue without a part marker that the queue admits is first grilled (docs/COORDINATOR.md). The Ready column is the queue: `limits.max_parents` (default 1, D-108) caps the slots for split parents. The loop takes the top Ready parent in Linear's manual order (`sortOrder`, then priority, then oldest). Grill and plan hold no slot. A split parent takes a slot only when it passes the overlap gate and is not in Needs input. It keeps the slot until it is Done, Canceled, in Needs input or blocked by an overlap. Then it gives the slot back and keeps its split record. `loop.json` keeps the holders in `parentSlots`. A free slot goes to the waiting parent with the oldest split record. A holder is never preempted. A new grill starts only when a slot is free, fewer than `max_parents` split parents wait, and the run admission allows it. A parent without a split record, such as a grill escalation or a second bad plan, holds no slot. The other parents stay untouched in Ready.
 
 Each waiting parent logs one line per wait, `<key> waits, <parent> is in flight`; with more than one holder the keys join with `, ` and the line says `are in flight`. A full backlog logs `<key> waits, <a>, <b> wait for a parent slot`. A parent that takes a slot logs `<key> takes a parent slot`. A holder that gives its slot back logs `<key> gives back its parent slot: <reason>`, where the reason is `needs input`, `overlaps <with> on <file list>` or `<holders> hold the slots`. A file list is the first sorted file and ` and <n> more` when it has more than one. The overlap wait line is `<key> waits, overlaps <with> on <file list>`. A wait line logs again only when its text changes, or the parent stops waiting and then waits again. `max_parents` sits next to `limits.max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at once (Dispatch).
@@ -603,6 +632,8 @@ After the verdict:
 **Docs-only parts (D-102).** A part whose PR changed only markdown files or files under `docs/` skips the review, as a part with review `no` does (D-084). The loop reads the files from `shipped[part.id].files`, saved at the last ship. A protected path is never docs-only, and a part with no known files keeps its review (fail closed). The parent label `review:yes` still forces one review, and the loop logs `docs-only change, review skipped` when it skips.
 
 ## QA
+Since D-110, new work does not split: see "One builder per issue". This section describes the old path. Only split records made before D-110 use it.
+
 QA reviews one PR, when that part reaches In Review (D-040, D-049). It checks the part's own "Done when" and "Verify" sections against the running product before anything merges (D-013, D-051). A part body from before D-049 has no such sections; QA then falls back to the parent's checklist. QA does not read the whole repo. A part whose body has **Do not touch** gets one more item, `Plan`, before `Verify` (D-109). `Plan` passes only when the change edits only the Files (or a file with a `Scope:` line), adds each Signature as written, has each Tests-first test, and leaves each Do-not-touch entry unchanged. The QA prompt holds the part brief, so it holds the plan. It has no Memory section and no grill calls, and it lists Done-when items and Verify commands once. A tests-only round judges `Plan` like every other item.
 
 A part with QA `none` gets no QA round (D-084): once it is In Review and its one review passed (or its review is `no`), the loop queues it for the merge gate directly. A part with review `no` needs no reviewer approval for QA to start. For a part with review `yes`, QA starts only after its one review passed: the reviewer approved, or the builder pushed its fix after a send-back (MET-226, D-060, D-102). While a part of the round waits for its review, the QA sub-issue stays Ready and the loop logs `<QA key> waits, <part key> review pending`, once per wait and again only when the pending set changes (D-050). A `QA: tests` part waits the same way (D-053). If the PR head moves while the round runs, the round posts no review and re-queues with no QA failure. QA then runs on the new head, with no re-review (MET-226, D-102).
@@ -932,6 +963,8 @@ Every `needs_input`, `needs_human` and `notice` event posts exactly one item to 
 `pausedAt` is set only on an in-flight run that a pause is cancelling. `stopReason: "self-update"` is set with it when a waiting self-update stops the run. `interrupted[].reason` is `paused`, `self-update`, `uncommitted changes` or `commits not on the remote`; a file from before these reasons loads as `paused`. `excludesFile` is the run's exclude file, so synced files do not count as uncommitted changes; it is optional. `selfUpdate.state` is `pending`, `applying`, `done`, `blocked` or `failed`. `endedAt` is set only on an ended hold kept for its backoff.
 
 `limits` is legacy (D-092). The daemon keeps holds in `<globalDir>/state/holds.json`, as `{ "version": 1, "holds": { "<harness>": { "until": "…", "since": "…", "backoffMs": 900000, "endedAt": "…" } } }`. The first start moves a `limits` key into that file and leaves the key empty. A loop with no hold store, such as a test loop, still keeps its holds there. `harnessSwitch` stays here, per issue.
+
+`splits[].self`, `splits[].siblings` and `splits[].pendingSiblings` (D-110). `self: true` marks an issue built on itself: `parts` is `[<issue id>]`, and `qa` is absent. `siblings` lists the keys of the sibling issues filed from the plan, in plan order. `pendingSiblings` lists the siblings still to file, each with its title and description. A self record whose `parts` is not exactly its own id is dropped. A malformed `siblings` or `pendingSiblings` is dropped, and the other fields stay. An old record loads without these keys.
 
 `pendingQa` is optional and keyed by QA sub-issue id. Each entry holds the parent id, the reviews with their original cases and PR heads, the payloads and status of unfinished review posts, and the completed settlement steps. Older files load without the key. The loader drops malformed records (D-058).
 
